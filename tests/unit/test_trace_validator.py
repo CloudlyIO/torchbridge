@@ -191,10 +191,11 @@ class TestCpuCpuIdentical:
         assert result.final_passed is True
 
     def test_amplification_all_ones_when_zero_diff(self):
-        """When step1_max_diff == 0, amplification stays 1.0 for all steps."""
+        """No step differs → no baseline, and every amplification is a true 1.0."""
         tracer = _make_tracer(_IdentityModel())
         x = torch.randn(1, 8)
         result = tracer.run(x, steps=5)
+        assert result.amplification_baseline_step is None
         for sr in result.step_results:
             assert sr.cumulative_amplification == pytest.approx(1.0)
 
@@ -245,6 +246,78 @@ class TestAmplification:
         result = tracer.run(x, steps=8)
         all_amplifs = [sr.cumulative_amplification for sr in result.step_results]
         assert result.max_amplification == pytest.approx(max(all_amplifs))
+
+
+class _OffsetFromStep2(nn.Module):
+    """Adds 0.25 * (k - 1) on its k-th call: exactly 0 at step 1, then growing.
+
+    Multiples of 0.25 are exact in float32, so the expected ratios are exact.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls = 0
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        self.calls += 1
+        return x + 0.25 * (self.calls - 1)
+
+
+class _SideB(nn.Module):
+    """Live-path variant: the tracer calls A then B each step, from one model.
+
+    Both sides are deep copies of the same module, so the side is told apart by
+    a counter shared through the class: odd calls are A, even calls are B.
+    """
+
+    calls = [0]
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        self.calls[0] += 1
+        n = self.calls[0]
+        if n % 2 == 1:
+            return x
+        return x + 0.25 * (n // 2 - 1)
+
+
+class TestAmplificationBaseline:
+    """#127: a step 1 that matches exactly must not freeze amplification at 1.0."""
+
+    def test_live_zero_step1_then_growth_is_reported(self):
+        _SideB.calls[0] = 0
+        result = _make_tracer(_SideB()).run(torch.zeros(1, 8), steps=4)
+        diffs = [sr.max_diff for sr in result.step_results]
+        assert diffs == [0.0, 0.25, 0.5, 0.75]
+        assert result.amplification_baseline_step == 2
+        amps = [sr.cumulative_amplification for sr in result.step_results]
+        assert amps == [1.0, 1.0, 2.0, 3.0]
+        assert result.max_amplification == 3.0
+
+    def test_offline_zero_step1_then_growth_is_reported(self):
+        x = torch.zeros(1, 8)
+        record = _make_tracer(_IdentityModel()).record(x, steps=4)
+        replayed = _make_tracer(_OffsetFromStep2()).replay(record)
+        result = compare_records(record, replayed)
+        assert [sr.max_diff for sr in result.step_results] == [0.0, 0.25, 0.5, 0.75]
+        assert result.amplification_baseline_step == 2
+        amps = [sr.cumulative_amplification for sr in result.step_results]
+        assert amps == [1.0, 1.0, 2.0, 3.0]
+        assert result.max_amplification == 3.0
+
+    def test_nonzero_step1_keeps_step1_as_baseline(self):
+        """The common case is unchanged: step 1 is the baseline, as before."""
+        x = torch.zeros(1, 8)
+        record = _make_tracer(_IdentityModel()).record(x, steps=3)
+        replayed = _make_tracer(_NoisyModel(offset=0.25)).replay(record)
+        result = compare_records(record, replayed)
+        assert result.step_results[0].max_diff == 0.25
+        assert result.amplification_baseline_step == 1
+        assert [sr.cumulative_amplification for sr in result.step_results] == [1.0] * 3
+
+    def test_baseline_step_is_serialised(self):
+        _SideB.calls[0] = 0
+        d = _make_tracer(_SideB()).run(torch.zeros(1, 8), steps=3).to_dict()
+        assert d["amplification_baseline_step"] == 2
 
 
 # ── Pass/fail and first_divergence_step ──────────────────────────────────────
