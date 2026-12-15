@@ -80,7 +80,12 @@ class TraceStepResult:
     """True if max_diff <= tolerance threshold from ToleranceDB."""
 
     cumulative_amplification: float
-    """max_diff[step] / max_diff[1]. Always 1.0 at step 1. 1.0 if step 1 max_diff == 0."""
+    """max_diff[step] / max_diff[baseline step].
+
+    The baseline is the first step whose max_diff is non-zero, recorded in
+    ``TraceValidationResult.amplification_baseline_step``. Usually step 1, so
+    this is 1.0 there. Steps before the baseline differ by exactly 0 and read 1.0.
+    """
 
 
 @dataclass
@@ -143,6 +148,15 @@ class TraceValidationResult:
     what actually ran, which is what makes a saved result checkable later.
     """
 
+    amplification_baseline_step: int | None = None
+    """Step whose max_diff is the denominator of every amplification.
+
+    The first step with a non-zero max_diff — step 1 unless step 1 matched
+    exactly. None if no step differed, in which case every amplification is 1.0
+    because nothing moved, not because a growth was hidden behind a zero
+    denominator.
+    """
+
     def to_dict(self) -> dict[str, Any]:
         """Serialize to JSON-compatible dict."""
         return {
@@ -163,6 +177,7 @@ class TraceValidationResult:
             "env_b": self.env_b,
             "first_divergence_step": self.first_divergence_step,
             "max_amplification": self.max_amplification,
+            "amplification_baseline_step": self.amplification_baseline_step,
             "final_passed": self.final_passed,
             "step_results": [
                 {
@@ -426,7 +441,7 @@ class MultiStepTracer:
         # would otherwise hit a device mismatch on the first append.
         current_input = input_ids.detach().clone().cpu()
 
-        step1_max_diff: float | None = None
+        baseline_diff: float | None = None
 
         for step_idx in range(steps):
             step_num = step_idx + 1  # 1-indexed
@@ -468,13 +483,11 @@ class MultiStepTracer:
             # Replace with 0.0 so the result remains JSON-serialisable.
             cos_sim = _cos if _cos == _cos else 0.0
 
-            # Amplification factor relative to step 1
-            if step1_max_diff is None:
-                step1_max_diff = max_diff
-            if step1_max_diff == 0.0:
-                amplification = 1.0
-            else:
-                amplification = max_diff / step1_max_diff
+            # Amplification relative to the first non-zero step
+            if baseline_diff is None and max_diff != 0.0:
+                baseline_diff = max_diff
+                result.amplification_baseline_step = step_num
+            amplification = _amplification(max_diff, baseline_diff)
 
             within_tol = max_diff <= tol.atol
 
@@ -818,7 +831,7 @@ def compare_records(
         tolerance_rule="atol_only",
     )
 
-    step1_max_diff: float | None = None
+    baseline_diff: float | None = None
 
     for step_idx in range(n_steps):
         step_num = step_idx + 1
@@ -854,9 +867,10 @@ def compare_records(
         )
         cos_sim = _cos if _cos == _cos else 0.0
 
-        if step1_max_diff is None:
-            step1_max_diff = max_diff
-        amplification = 1.0 if step1_max_diff == 0.0 else max_diff / step1_max_diff
+        if baseline_diff is None and max_diff != 0.0:
+            baseline_diff = max_diff
+            result.amplification_baseline_step = step_num
+        amplification = _amplification(max_diff, baseline_diff)
 
         within_tol = max_diff <= tol.atol
         result.step_results.append(
@@ -901,6 +915,18 @@ def compare_records(
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
+
+
+def _amplification(max_diff: float, baseline_diff: float | None) -> float:
+    """max_diff relative to the baseline step's max_diff.
+
+    Shared by the live and offline paths so the two cannot drift apart. With no
+    baseline yet, every step so far differed by exactly 0, so 1.0 is a true
+    statement rather than a stand-in for a ratio that could not be computed.
+    """
+    if baseline_diff is None:
+        return 1.0
+    return max_diff / baseline_diff
 
 
 def _extract_tensor(output: Any, is_lm: bool) -> torch.Tensor:
