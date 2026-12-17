@@ -129,7 +129,7 @@ tb-validate --compare cuda rocm --model ./model.pt
 |------|-------------|---------|
 | `--otel` | Emit validation results as OpenTelemetry spans | false |
 | `--otel-endpoint` | OTLP endpoint URL (e.g. Langfuse, W&B, Honeycomb) | `OTEL_EXPORTER_OTLP_ENDPOINT` env |
-| `--cert` | Generate compliance certificate (SHA256 signed pass/fail) | false |
+| `--cert FILE` | Save a compliance certificate (SHA256 signed pass/fail) to FILE after `--compare` | none |
 
 **Examples:**
 
@@ -147,7 +147,7 @@ tb-validate --compare cuda rocm --model ./model.pt --trace --steps 50 --autoregr
 tb-validate --compare cuda cpu --model ./model.pt --ci --output report.json
 
 # Compliance certificate + OTel export to Langfuse
-tb-validate --compare cuda rocm --model ./model.pt --cert --otel --otel-endpoint https://cloud.langfuse.com/api/public/otel
+tb-validate --compare cuda rocm --model ./model.pt --cert cert.json --otel --otel-endpoint https://cloud.langfuse.com/api/public/otel
 ```
 
 ## All Entry Points
