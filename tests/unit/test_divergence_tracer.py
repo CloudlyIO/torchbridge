@@ -207,3 +207,73 @@ class TestCompareWith:
         results = test.compare_with(ref)
         diffs = [r.max_diff for r in results]
         assert diffs == sorted(diffs, reverse=True)
+
+
+# ── Layer flag follows the atol it was compared with (#131) ──────────────────
+
+
+def _shifted_pair(shift: float) -> tuple[DivergenceTracer, DivergenceTracer]:
+    """Trace a model and a copy whose first bias is shifted by ``shift``."""
+    import copy
+
+    torch.manual_seed(0)
+    ref_model = _SimpleModel()
+    test_model = copy.deepcopy(ref_model)
+    with torch.no_grad():
+        test_model.linear1.bias += shift
+    x = torch.randn(2, 8)
+
+    ref = DivergenceTracer(ref_model)
+    with ref, torch.no_grad():
+        ref_model(x)
+    test = DivergenceTracer(test_model)
+    with test, torch.no_grad():
+        test_model(x)
+    return ref, test
+
+
+class TestLayerThreshold:
+    def test_compare_with_flag_changes_with_atol(self):
+        ref, test = _shifted_pair(1e-3)
+        loose = {r.layer_name: r for r in test.compare_with(ref, atol=1.0)}
+        tight = {r.layer_name: r for r in test.compare_with(ref, atol=1e-6)}
+        # Same diffs, different limit: linear1 is off by ~1e-3.
+        assert loose["linear1"].max_diff == tight["linear1"].max_diff
+        assert not loose["linear1"].exceeds_threshold
+        assert tight["linear1"].exceeds_threshold
+
+    def test_small_diff_flagged_under_tight_atol(self):
+        """A 5e-5 diff is under the old fixed 1e-4 but over a 1e-6 limit."""
+        ref, test = _shifted_pair(5e-5)
+        rows = {r.layer_name: r for r in test.compare_with(ref, atol=1e-6)}
+        assert rows["linear1"].exceeds_threshold
+
+    def test_compare_with_records_atol_as_threshold(self):
+        ref, test = _shifted_pair(1e-3)
+        for r in test.compare_with(ref, atol=2e-2):
+            assert r.threshold == 2e-2
+            assert r.exceeds_threshold == (r.max_diff > 2e-2)
+
+    def test_layers_with_divergence_records_atol_as_threshold(self):
+        model = _SimpleModel()
+        tracer = DivergenceTracer(model)
+        with tracer:
+            model(torch.randn(2, 8))
+            model(torch.randn(2, 8))
+        rows = tracer.layers_with_divergence(atol=1e-6)
+        assert rows
+        for r in rows:
+            assert r.threshold == 1e-6
+            assert r.exceeds_threshold
+
+    def test_direct_construction_keeps_1e4_default(self):
+        from torchbridge.testing.divergence import LayerDivergence
+
+        def make(max_diff: float, **kw: float) -> LayerDivergence:
+            return LayerDivergence(
+                "a", max_diff, mean_diff=0.0, cosine_sim=1.0, output_shape=(1,), **kw
+            )
+
+        assert make(2e-4).exceeds_threshold
+        assert not make(5e-5).exceeds_threshold
+        assert not make(2e-4, threshold=1e-3).exceeds_threshold

@@ -309,3 +309,57 @@ class TestModelPathPrivacy:
             if getattr(a, "dest", None) == "otel_endpoint"
         )
         assert "data-retention" in action.help
+
+
+# ── Per-layer flag uses the run's tolerance (#131) ───────────────────────────
+
+
+class TestPerLayerThreshold:
+    def _run_per_layer(self, tmp_path, atol: float):
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import MagicMock
+
+        import torch.nn as nn
+
+        from torchbridge.testing.divergence import DivergenceTracer
+        from torchbridge.testing.tolerance_db import ToleranceEntry
+
+        model = nn.Sequential(nn.Linear(4, 4), nn.Linear(4, 2))
+        mock_path = MagicMock()
+        mock_path.exists.return_value = True
+        mock_path.name = "model.pt"
+        entry = ToleranceEntry(atol=atol, rtol=1e-3, source="derived", notes="")
+        real_compare = DivergenceTracer.compare_with
+
+        buf = io.StringIO()
+        args = _make_args(
+            model=str(tmp_path / "model.pt"), input_shape="1,4", ci=True, per_layer=True
+        )
+        with (
+            patch("torchbridge.cli.validate.Path", return_value=mock_path),
+            patch("torchbridge.cli.validate.torch.load", return_value=model),
+            patch(
+                "torchbridge.testing.tolerance_db.ToleranceDB.get", return_value=entry
+            ),
+            patch.object(
+                DivergenceTracer,
+                "compare_with",
+                autospec=True,
+                side_effect=real_compare,
+            ) as spy,
+            redirect_stdout(buf),
+        ):
+            ValidateCommand._run_compare(args)
+        return json.loads(buf.getvalue()), spy
+
+    def test_compare_with_receives_tolerance_atol(self, tmp_path):
+        data, spy = self._run_per_layer(tmp_path, atol=3e-2)
+        assert data["per_layer"], "expected per-layer rows for a two-layer model"
+        assert spy.call_args.kwargs.get("atol") == 3e-2
+
+    def test_per_layer_rows_record_applied_threshold(self, tmp_path):
+        data, _ = self._run_per_layer(tmp_path, atol=3e-2)
+        for row in data["per_layer"]:
+            assert row["threshold"] == data["tolerance_atol"] == 3e-2
+            assert row["exceeds_threshold"] == (row["max_diff"] > 3e-2)

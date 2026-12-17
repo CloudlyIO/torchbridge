@@ -69,6 +69,7 @@ _LAYER_SPAN_SCHEMA: dict[str, tuple[str, type]] = {
     "layer": ("torchbridge.layer.name", str),
     "max_diff": ("torchbridge.layer.max_diff", float),
     "cosine_sim": ("torchbridge.layer.cosine_sim", float),
+    "threshold": ("torchbridge.layer.threshold", float),
     "exceeds_threshold": ("torchbridge.layer.exceeded", bool),
 }
 

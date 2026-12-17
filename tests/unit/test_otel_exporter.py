@@ -51,7 +51,7 @@ class TestSpanSchema:
     def test_layer_schema_has_required_keys(self):
         from torchbridge.testing.otel_exporter import _LAYER_SPAN_SCHEMA
 
-        required = {"layer", "max_diff", "cosine_sim", "exceeds_threshold"}
+        required = {"layer", "max_diff", "cosine_sim", "threshold", "exceeds_threshold"}
         assert required.issubset(_LAYER_SPAN_SCHEMA.keys())
 
     def test_layer_schema_values_are_valid_tuples(self):
