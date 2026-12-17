@@ -31,6 +31,16 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 
+_BACKEND_TYPE_TOLERANCE_NAMES = {"nvidia": "cuda", "amd": "rocm"}
+"""``BackendType`` values whose name is not a ToleranceDB backend.
+
+``run()`` passes ``BackendType.value``, and ``nvidia`` and ``amd`` have no row
+in the table, so both silently took the 1.0e-3 safe default. They are mapped
+to the name of the stack they run on and then canonicalised exactly as the CLI
+does (which also sends ``tpu`` to ``xla``).
+"""
+
+
 @dataclass
 class BackendTolerance:
     """Numerical tolerance thresholds for cross-backend output comparisons."""
@@ -46,11 +56,19 @@ class BackendTolerance:
     def for_backend(
         cls, backend_name: str, dtype_name: str = "float32"
     ) -> BackendTolerance:
-        """Look up empirical tolerances from the built-in tolerance DB."""
-        from torchbridge.testing.tolerance_db import ToleranceDB
+        """Look up empirical tolerances from the built-in tolerance DB.
 
+        ``backend_name`` may be a ``BackendType`` value (``nvidia``, ``amd``,
+        ``tpu``) or a ToleranceDB/CLI name (``cuda``, ``rocm``, ``xla``); both
+        resolve to the same row.
+        """
+        from torchbridge.testing.tolerance_db import ToleranceDB
+        from torchbridge.testing.trace_validator import _tolerance_key
+
+        name = backend_name.lower()
+        key = _tolerance_key(_BACKEND_TYPE_TOLERANCE_NAMES.get(name, name))
         db = ToleranceDB()
-        pair = db.get(backend_name, dtype_name)
+        pair = db.get(key, dtype_name)
         return cls(atol=pair.atol, rtol=pair.rtol)
 
 
