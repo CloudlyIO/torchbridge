@@ -6,9 +6,10 @@ Reads the JSON produced by ``tb-validate --compare A B --trace`` and emits a
 Markdown table. Two things drive the design.
 
 **Every field is optional.** Results written before provenance was recorded have
-no ``atol``, ``atol_source``, ``input`` or ``env_*``. The four committed A10G
-runs are exactly that shape and are the only real hardware measurements we have,
-so dropping them was never an option. Missing values render as
+no ``atol``, ``atol_source``, ``input`` or ``env_*``. The three committed A10G
+traces in ``results/paper1`` (Qwen3-0.6B, cuda vs cpu, bf16/fp16/fp32) are
+exactly that shape and are the only real hardware measurements we have, so
+dropping them was never an option. Missing values render as
 ``not recorded`` rather than being hidden — a reader has to be able to see which
 rows cannot be re-checked.
 

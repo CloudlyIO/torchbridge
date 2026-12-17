@@ -5,7 +5,7 @@ Turns trace result files into the paper's tables. Two constraints shape it.
 
 Files written before the provenance work lack ``model_family``, ``atol``,
 ``atol_source``, ``input`` and the ``env_*`` blocks, so every field has to be
-optional — the four committed A10G results are exactly that shape, and silently
+optional — the three committed A10G traces are exactly that shape, and silently
 dropping them would lose the only real measurements we have.
 
 And the step at which amplification peaks is not a stored field. The paper
@@ -83,7 +83,7 @@ class TestPeakStep:
 
 
 class TestOldFilesStillLoad:
-    """The four committed A10G results predate the provenance fields."""
+    """The three committed A10G traces predate the provenance fields."""
 
     def test_an_old_shaped_file_loads(self, tmp_path):
         p = _write(tmp_path, "old.json", _trace())
@@ -169,14 +169,14 @@ _A10G_RESULTS = sorted(RESULTS_DIR.glob("*a10g*.json")) if RESULTS_DIR.is_dir() 
 
 @pytest.mark.skipif(
     not _A10G_RESULTS,
-    reason="the A10G traces live on the paper-1 results branch, not on main",
+    reason="the A10G traces are not present in results/paper1",
 )
 class TestRealCommittedFiles:
     """The script must work on the real result files, where those are present.
 
-    The committed traces live on the paper-1 results branch rather than on main,
-    so this class skips when the directory is absent instead of failing. It still
-    runs — and still guards the numbers — on the branch that holds them.
+    The traces are committed to main under ``results/paper1``, so this class
+    runs in CI and guards the numbers. It skips rather than fails only in a
+    checkout where those files are absent.
     """
 
     def test_every_recorded_dtype_produces_a_row(self):
@@ -186,6 +186,13 @@ class TestRealCommittedFiles:
         housekeeping instead of about the script."""
         rows = collect_rows("results/paper1")
         assert {r["dtype"] for r in rows} == {"bfloat16", "float16", "float32"}
+
+    def test_trace_count_matches_the_docstrings(self):
+        """The module docstrings say three A10G traces stand behind the
+        tables. Counted over rows (trace results), not over files in the
+        directory, so the sanity run and hardware report do not affect it."""
+        rows = collect_rows("results/paper1")
+        assert len([r for r in rows if "a10g" in r["file"]]) == 3
 
     def test_no_committed_result_is_silently_dropped(self):
         """Every trace result on disk has to appear. A parse failure that
