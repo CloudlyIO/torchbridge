@@ -1016,13 +1016,16 @@ Examples:
                             model_dev2(input_ids=x_dev2) if is_hf_model else model_dev2(
                                 x_dev2
                             )
-                    divergences = test_tracer.compare_with(ref_tracer)
+                    # Flag layers against the limit the whole output is judged
+                    # by, and record it so a reader can see what a mark means.
+                    divergences = test_tracer.compare_with(ref_tracer, atol=tol.atol)
                     for d in divergences:
                         layer_rows.append(
                             {
                                 "layer": d.layer_name,
                                 "max_diff": d.max_diff,
                                 "cosine_sim": d.cosine_sim,
+                                "threshold": d.threshold,
                                 "exceeds_threshold": d.exceeds_threshold,
                             }
                         )

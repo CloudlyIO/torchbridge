@@ -46,11 +46,15 @@ class LayerDivergence:
     output_shape: tuple[int, ...]
     backend: str = "unknown"
     dtype: str = "float32"
+    #: Absolute limit the layer is judged against. ``compare_with`` and
+    #: ``layers_with_divergence`` set it from their ``atol``; 1e-4 applies only
+    #: when the record is built directly.
+    threshold: float = 1e-4
 
     @property
     def exceeds_threshold(self) -> bool:
-        """True if max_diff > 1e-4 (default threshold)."""
-        return self.max_diff > 1e-4
+        """True if ``max_diff`` is greater than ``threshold``."""
+        return self.max_diff > self.threshold
 
 
 @dataclass
@@ -129,7 +133,9 @@ class DivergenceTracer:
         Args:
             reference: A second :class:`DivergenceTracer` that ran on a different
                 device (typically CPU).
-            atol: Absolute tolerance used to flag divergent layers.
+            atol: Absolute tolerance used to flag divergent layers. Stored as
+                each result's ``threshold``, so ``exceeds_threshold`` means
+                ``max_diff > atol``.
 
         Returns:
             List of :class:`LayerDivergence`, one per compared layer, sorted by
@@ -168,6 +174,7 @@ class DivergenceTracer:
                         output_shape=tuple(test_out.shape),
                         backend=str(self._device),
                         dtype=str(test_out.dtype).replace("torch.", ""),
+                        threshold=atol,
                     )
                 )
             except Exception as e:
@@ -209,6 +216,7 @@ class DivergenceTracer:
                         mean_diff=float(diff.mean()),
                         cosine_sim=0.0,
                         output_shape=tuple(a.shape),
+                        threshold=atol,
                     )
                 )
         results.sort(key=lambda r: r.max_diff, reverse=True)
