@@ -414,6 +414,45 @@ class TestAutoregressive:
         result = tracer.run(x, steps=3, autoregressive=True)
         assert len(result.step_results) == 3
 
+    def test_ar_feeds_both_backends_backend_a_tokens(self):
+        """Both backends see the same input at every step, grown only from
+        backend_a's greedy token; backend_b's output is never fed back."""
+        vocab_size = 8
+
+        class _CallOrderLM(nn.Module):
+            # Class-level, so the log and counter survive run()'s deepcopy
+            # and are shared by the two model copies.
+            seen: list[torch.Tensor] = []
+
+            def forward(self, input_ids):
+                calls = len(type(self).seen)
+                type(self).seen.append(input_ids.clone())
+                # backend_a is called first each step and votes token 1;
+                # backend_b votes token 2, so any B-derived token shows up.
+                logits = torch.zeros(*input_ids.shape, vocab_size)
+                logits[..., 1 if calls % 2 == 0 else 2] = 1.0
+                return _FakeLMOutput(logits)
+
+        cpu = torch.device("cpu")
+        tracer = MultiStepTracer(
+            model=_CallOrderLM(),
+            device_a=cpu,
+            device_b=cpu,
+            backend_a="cpu",
+            backend_b="cpu",
+            is_lm=True,
+        )
+        prompt = torch.zeros(1, 3, dtype=torch.long)
+        tracer.run(prompt, steps=4, autoregressive=True)
+
+        seen = _CallOrderLM.seen
+        assert len(seen) == 8
+        for step in range(4):
+            x_a, x_b = seen[2 * step], seen[2 * step + 1]
+            assert torch.equal(x_a, x_b)
+            assert x_a.shape == (1, 3 + step)
+            assert x_a[0, 3:].tolist() == [1] * step
+
 
 # ── Model copy isolation ──────────────────────────────────────────────────────
 
