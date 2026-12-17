@@ -41,7 +41,7 @@ tb-validate --compare cuda rocm --model ./model.pt --per-layer
 tb-validate --compare cuda rocm --model ./model.pt --trace --steps 50 --autoregressive
 
 # Compliance certificate + OTel span export (Langfuse, W&B, etc.)
-tb-validate --compare cuda rocm --model ./model.pt --cert --otel
+tb-validate --compare cuda rocm --model ./model.pt --cert cert.json --otel
 
 # CI mode — exits non-zero if max_diff exceeds tolerance
 tb-validate --compare cuda rocm --model ./model.pt --ci
@@ -88,7 +88,7 @@ print(f"Validation: {results.passed}/{results.total_tests} tests passed")
 |------------|----------------------|
 | **Cross-backend validation** | `tb-validate --compare cuda rocm` — per-layer divergence, empirical tolerance DB (442 entries: 13 model families × 13 backends), CI-ready JSON |
 | **Multi-step agentic trace** | `tb-validate --trace --steps 50 --autoregressive` — tracks how max_diff amplifies across N autoregressive steps; reports first-divergence-step and amplification factor |
-| **Compliance certificates** | `tb-validate --cert` — SHA256-signed pass/fail certificate for KV handoff physical spec (page size, alignment, layout) |
+| **Compliance certificates** | `tb-validate --cert FILE` — SHA256-signed pass/fail certificate for KV handoff physical spec (page size, alignment, layout) |
 | **Observability integration** | `tb-validate --otel` — emits validation spans (max_diff, cosine_sim, per-layer child spans) to any OTLP endpoint (Langfuse, W&B Weave, Honeycomb) |
 | **Compatibility matrices** | 13 empirically-sourced matrices: `(backend, architecture) → optimal quant format / attention kernel / adapter method / FSDP strategy / torch.compile mode` |
 | **Config advisory** | `tb-advisor` — FSDP, quantization, KV cache, speculative decoding, disaggregated fleet (`--mode disaggregated`), heterogeneous clusters (`--mode heterogeneous`) |
