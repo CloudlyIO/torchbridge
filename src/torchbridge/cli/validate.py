@@ -613,7 +613,11 @@ Examples:
             type=str,
             metavar="FILE",
             default=None,
-            help="Save a compliance certificate to FILE after --compare (JSON)",
+            help=(
+                "Save a compliance certificate to FILE after --compare (JSON). "
+                "HMAC-SHA256 signed if TORCHBRIDGE_CERT_KEY is set, otherwise "
+                "an unkeyed SHA-256 checksum that detects corruption only"
+            ),
         )
 
         parser.add_argument(
@@ -2238,7 +2242,11 @@ def main():
         type=str,
         metavar="FILE",
         default=None,
-        help="Save a compliance certificate to FILE after --compare (JSON)",
+        help=(
+            "Save a compliance certificate to FILE after --compare (JSON). "
+            "HMAC-SHA256 signed if TORCHBRIDGE_CERT_KEY is set, otherwise "
+            "an unkeyed SHA-256 checksum that detects corruption only"
+        ),
     )
 
     parser.add_argument(

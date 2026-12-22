@@ -88,7 +88,7 @@ print(f"Validation: {results.passed}/{results.total_tests} tests passed")
 |------------|----------------------|
 | **Cross-backend validation** | `tb-validate --compare cuda rocm` — per-layer divergence, empirical tolerance DB (442 entries: 13 model families × 13 backends), CI-ready JSON |
 | **Multi-step agentic trace** | `tb-validate --trace --steps 50 --autoregressive` — tracks how max_diff amplifies across N autoregressive steps; reports first-divergence-step and amplification factor |
-| **Compliance certificates** | `tb-validate --cert` — SHA256-signed pass/fail certificate for KV handoff physical spec (page size, alignment, layout) |
+| **Compliance certificates** | `tb-validate --compare A B --cert FILE` — pass/fail certificate for the comparison run, fingerprinted over every field: HMAC-SHA256 signed when `TORCHBRIDGE_CERT_KEY` is set, otherwise an unkeyed SHA-256 checksum (detects corruption, not deliberate edits); check with `verify_certificate()` |
 | **Observability integration** | `tb-validate --otel` — emits validation spans (max_diff, cosine_sim, per-layer child spans) to any OTLP endpoint (Langfuse, W&B Weave, Honeycomb) |
 | **Compatibility matrices** | 13 empirically-sourced matrices: `(backend, architecture) → optimal quant format / attention kernel / adapter method / FSDP strategy / torch.compile mode` |
 | **Config advisory** | `tb-advisor` — FSDP, quantization, KV cache, speculative decoding, disaggregated fleet (`--mode disaggregated`), heterogeneous clusters (`--mode heterogeneous`) |

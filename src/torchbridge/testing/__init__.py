@@ -22,6 +22,7 @@ Example usage::
 from torchbridge.testing.compliance_cert import (
     ComplianceCertificate,
     generate_certificate,
+    verify_certificate,
 )
 from torchbridge.testing.decorator import cross_backend
 from torchbridge.testing.divergence import DivergenceTracer, LayerDivergence
@@ -33,6 +34,7 @@ from torchbridge.testing.tolerance_db import ToleranceDB, TolerancePair
 __all__ = [
     "ComplianceCertificate",
     "generate_certificate",
+    "verify_certificate",
     "BackendTolerance",
     "CrossBackendTestSuite",
     "DivergenceTracer",

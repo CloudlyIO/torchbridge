@@ -11,6 +11,20 @@
 ## [Unreleased]
 
 ### Fixed
+- **The compliance certificate's fingerprint covered 6 of its 10 fields and
+  signed nothing.** `timestamp`, `cosine_sim` and `torchbridge_version` could be
+  edited without the fingerprint changing, `max_diff` was rounded to 12 decimal
+  places before hashing, and the hash was an unkeyed SHA-256 — anyone could flip
+  `FAILED` to `PASSED` and recompute it — although the module, `README.md` and
+  `docs/guides/cli.md` called it "tamper-evident" and "SHA256 signed". The
+  fingerprint (`fingerprint_version: 2`) now covers a canonical serialisation of
+  every field but itself, floats as `float.hex()`. With `TORCHBRIDGE_CERT_KEY`
+  set (or `key=`) it is an HMAC-SHA256 and the certificate records
+  `fingerprint_alg: "hmac-sha256"` and a non-secret `key_id`; without a key it
+  is `fingerprint_alg: "sha256"` and documented as a corruption checksum only.
+  New `verify_certificate()` checks a certificate, its dict or its JSON file;
+  given a key it rejects unkeyed and pre-v2 certificates, and without one it
+  still verifies pre-v2 files with the old six-field scheme.
 - **`non_decoder_trait` let every plain encoder through.** It caught
   encoder-decoders, vision-language models and MoE, but not BERT, RoBERTa,
   DeBERTa or DINOv2, all of which fell through to the parameter-count check and
