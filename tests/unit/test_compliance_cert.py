@@ -8,7 +8,9 @@ Covers:
   - torchbridge_version is a non-empty string
   - Fingerprint is a 64-char hex string (SHA256)
   - Fingerprint is deterministic (same inputs → same fingerprint)
-  - Changing any key field changes the fingerprint
+  - verify_certificate: editing any field fails, keyed (HMAC) and unkeyed
+  - Keyed certificates cannot be forged without the key (issue #144)
+  - Pre-v2 certificates still verify with the six-field scheme
   - JSON serialisation round-trips correctly
   - Edge cases: max_diff=0.0, very small floats, model_id with path separators
   - Package-level import from torchbridge.testing
@@ -20,8 +22,12 @@ import re
 import pytest
 
 from torchbridge.testing.compliance_cert import (
+    CERT_KEY_ENV,
+    FINGERPRINT_VERSION,
     _compute_fingerprint,
+    _legacy_fingerprint_v1,
     generate_certificate,
+    verify_certificate,
 )
 
 # ---------------------------------------------------------------------------
@@ -131,44 +137,210 @@ class TestFingerprint:
         c = _cert()
         assert re.fullmatch(r"[0-9a-f]{64}", c.fingerprint)
 
-    def test_same_inputs_same_fingerprint(self):
-        fp1 = _compute_fingerprint("m", "cuda", "rocm", 1e-6, 1e-3, "PASSED")
-        fp2 = _compute_fingerprint("m", "cuda", "rocm", 1e-6, 1e-3, "PASSED")
-        assert fp1 == fp2
-
-    def test_different_status_different_fingerprint(self):
-        fp_pass = _compute_fingerprint("m", "cuda", "rocm", 1e-6, 1e-3, "PASSED")
-        fp_fail = _compute_fingerprint("m", "cuda", "rocm", 1e-6, 1e-3, "FAILED")
-        assert fp_pass != fp_fail
-
-    def test_different_max_diff_different_fingerprint(self):
-        fp1 = _compute_fingerprint("m", "cuda", "rocm", 1e-6, 1e-3, "PASSED")
-        fp2 = _compute_fingerprint("m", "cuda", "rocm", 2e-6, 1e-3, "PASSED")
-        assert fp1 != fp2
-
-    def test_different_model_different_fingerprint(self):
-        fp1 = _compute_fingerprint("model-a", "cuda", "rocm", 1e-6, 1e-3, "PASSED")
-        fp2 = _compute_fingerprint("model-b", "cuda", "rocm", 1e-6, 1e-3, "PASSED")
-        assert fp1 != fp2
-
-    def test_different_backends_different_fingerprint(self):
-        fp1 = _compute_fingerprint("m", "cuda", "rocm", 1e-6, 1e-3, "PASSED")
-        fp2 = _compute_fingerprint("m", "cuda", "cpu", 1e-6, 1e-3, "PASSED")
-        assert fp1 != fp2
+    def test_same_fields_same_fingerprint(self):
+        d = _cert().to_dict()
+        assert _compute_fingerprint(d, None) == _compute_fingerprint(dict(d), None)
 
     def test_cert_fingerprint_matches_compute(self):
-        c = _cert(
-            model_id="test-model",
-            backend_a="cuda",
-            backend_b="rocm",
-            max_diff=2.1e-6,
-            tolerance_atol=1e-3,
-            passed=True,
+        c = _cert()
+        assert c.fingerprint == _compute_fingerprint(c.to_dict(), None)
+
+    def test_unkeyed_cert_records_sha256(self, monkeypatch):
+        monkeypatch.delenv(CERT_KEY_ENV, raising=False)
+        c = _cert()
+        assert c.fingerprint_alg == "sha256"
+        assert c.key_id is None
+        assert c.fingerprint_version == FINGERPRINT_VERSION
+
+
+# ---------------------------------------------------------------------------
+# Verification (issue #144: every field covered, keyed signing)
+# ---------------------------------------------------------------------------
+
+
+# One replacement value per field. Each must differ from what _cert() produces.
+_FIELD_EDITS = {
+    "model_id": "other/model",
+    "backend_a": "cpu",
+    "backend_b": "cpu",
+    "timestamp": "2030-01-01T00:00:00+00:00",
+    "max_diff": 5e-5,
+    "cosine_sim": 0.5,
+    "tolerance_atol": 1.0,
+    "status": "FAILED",
+    "torchbridge_version": "9.9.9",
+    "fingerprint_version": 3,
+    "fingerprint_alg": "md5",
+    "key_id": "0000000000000000",
+}
+
+
+@pytest.fixture
+def no_env_key(monkeypatch):
+    monkeypatch.delenv(CERT_KEY_ENV, raising=False)
+
+
+@pytest.mark.usefixtures("no_env_key")
+class TestVerifyCertificate:
+    def test_field_edits_cover_every_field(self):
+        """Guards the parametrised test below: a new field must be added there."""
+        fields = set(_cert().to_dict()) - {"fingerprint"}
+        assert fields == set(_FIELD_EDITS)
+
+    def test_fresh_unkeyed_cert_verifies(self):
+        assert verify_certificate(_cert())
+
+    @pytest.mark.parametrize("field", sorted(_FIELD_EDITS))
+    def test_editing_any_field_fails_unkeyed(self, field):
+        d = json.loads(_cert().to_json())
+        d[field] = _FIELD_EDITS[field]
+        assert not verify_certificate(d)
+
+    @pytest.mark.parametrize("field", sorted(_FIELD_EDITS))
+    def test_editing_any_field_fails_keyed(self, field):
+        d = json.loads(_cert(key="secret").to_json())
+        d[field] = _FIELD_EDITS[field]
+        assert not verify_certificate(d, key="secret")
+
+    def test_adding_a_field_fails(self):
+        d = _cert().to_dict()
+        d["extra"] = "x"
+        assert not verify_certificate(d)
+
+    def test_issue_144_uncovered_fields_now_detected(self):
+        d = json.loads(
+            _cert(max_diff=5e-4, tolerance_atol=1e-4, passed=False).to_json()
         )
-        expected = _compute_fingerprint(
-            "test-model", "cuda", "rocm", 2.1e-6, 1e-3, "PASSED"
+        d.update(
+            cosine_sim=1.0,
+            timestamp="2030-01-01T00:00:00+00:00",
+            torchbridge_version="9.9.9",
         )
-        assert c.fingerprint == expected
+        assert not verify_certificate(d)
+
+    def test_sub_rounding_max_diff_change_detected(self):
+        """The old scheme rounded max_diff to 12 decimals before hashing."""
+        d = json.loads(_cert(max_diff=5e-4).to_json())
+        d["max_diff"] += 4e-13
+        assert not verify_certificate(d)
+
+    def test_json_file_roundtrip_verifies(self, tmp_path):
+        path = tmp_path / "cert.json"
+        path.write_text(_cert(max_diff=0.1 + 0.2).to_json())
+        assert verify_certificate(path)
+        assert verify_certificate(str(path))
+
+    def test_numpy_like_scalar_inputs_roundtrip(self, tmp_path):
+        """A float subclass (as numpy.float64 is) must hash as the JSON float."""
+
+        class F(float):
+            pass
+
+        path = tmp_path / "cert.json"
+        path.write_text(_cert(max_diff=F(2.5e-6), cosine_sim=F(0.99)).to_json())
+        assert verify_certificate(path)
+
+    def test_missing_fingerprint_fails(self):
+        d = _cert().to_dict()
+        del d["fingerprint"]
+        assert not verify_certificate(d)
+
+
+@pytest.mark.usefixtures("no_env_key")
+class TestKeyedCertificate:
+    def test_keyed_cert_records_alg_and_key_id(self):
+        c = _cert(key="secret")
+        assert c.fingerprint_alg == "hmac-sha256"
+        assert re.fullmatch(r"[0-9a-f]{16}", c.key_id)
+        assert "secret" not in c.to_json()
+
+    def test_keyed_cert_verifies_with_same_key(self):
+        assert verify_certificate(_cert(key="secret"), key="secret")
+        assert verify_certificate(_cert(key=b"secret"), key="secret")
+
+    def test_keyed_cert_fails_with_other_key(self):
+        assert not verify_certificate(_cert(key="secret"), key="other")
+
+    def test_keyed_cert_without_key_raises(self):
+        with pytest.raises(ValueError, match=CERT_KEY_ENV):
+            verify_certificate(_cert(key="secret"))
+
+    def test_key_read_from_env(self, monkeypatch):
+        monkeypatch.setenv(CERT_KEY_ENV, "secret")
+        c = _cert()
+        assert c.fingerprint_alg == "hmac-sha256"
+        assert verify_certificate(c)
+        assert verify_certificate(c, key="secret")
+        monkeypatch.delenv(CERT_KEY_ENV)
+        assert not verify_certificate(c, key="other")
+
+    def test_forging_without_key_fails(self):
+        """Issue #144: flip FAILED to PASSED and recompute — no longer verifies."""
+        d = json.loads(
+            _cert(
+                max_diff=5e-4, tolerance_atol=1e-4, passed=False, key="secret"
+            ).to_json()
+        )
+        d.update(status="PASSED", max_diff=5e-5)
+        d["fingerprint"] = _compute_fingerprint(d, None)
+        assert not verify_certificate(d, key="secret")
+        d["fingerprint"] = _compute_fingerprint(d, b"guess")
+        assert not verify_certificate(d, key="secret")
+
+    def test_downgrade_to_unkeyed_rejected_when_key_given(self):
+        d = json.loads(_cert(key="secret").to_json())
+        d.update(fingerprint_alg="sha256", key_id=None, status="FAILED")
+        d["fingerprint"] = _compute_fingerprint(d, None)
+        assert not verify_certificate(d, key="secret")
+
+    def test_empty_key_rejected(self):
+        with pytest.raises(ValueError, match="empty"):
+            _cert(key="")
+
+
+@pytest.mark.usefixtures("no_env_key")
+class TestLegacyCertificate:
+    """Certificates written before fingerprint_version 2 (six fields, unkeyed)."""
+
+    def _legacy(self):
+        d = {
+            "model_id": "Qwen/Qwen3-0.6B",
+            "backend_a": "cuda",
+            "backend_b": "cpu",
+            "timestamp": "2026-12-14T11:24:10.942009+00:00",
+            "max_diff": 5e-4,
+            "cosine_sim": 0.9921,
+            "tolerance_atol": 1e-4,
+            "status": "FAILED",
+            "torchbridge_version": "0.5.100",
+        }
+        d["fingerprint"] = _legacy_fingerprint_v1(
+            d["model_id"],
+            d["backend_a"],
+            d["backend_b"],
+            d["max_diff"],
+            d["tolerance_atol"],
+            d["status"],
+        )
+        return d
+
+    def test_legacy_digest_is_unchanged(self):
+        """Digest the pre-v2 code produced for these fields, pinned so old
+        certificates keep verifying."""
+        assert self._legacy()["fingerprint"] == (
+            "a6236588d82026b011ad08e74b7dbfdd0773190ef96638330365216bac12f63f"
+        )
+
+    def test_legacy_cert_verifies_without_key(self):
+        assert verify_certificate(self._legacy())
+
+    def test_legacy_covered_field_edit_fails(self):
+        d = self._legacy()
+        d["status"] = "PASSED"
+        assert not verify_certificate(d)
+
+    def test_legacy_cert_rejected_when_key_given(self):
+        assert not verify_certificate(self._legacy(), key="secret")
 
 
 # ---------------------------------------------------------------------------
@@ -201,6 +373,9 @@ class TestSerialisation:
             "tolerance_atol",
             "status",
             "torchbridge_version",
+            "fingerprint_version",
+            "fingerprint_alg",
+            "key_id",
             "fingerprint",
         ):
             assert field in d, f"Missing field: {field}"
@@ -278,7 +453,12 @@ class TestInputValidation:
 
 class TestPackageExports:
     def test_importable_from_torchbridge_testing(self):
-        from torchbridge.testing import ComplianceCertificate, generate_certificate
+        from torchbridge.testing import (
+            ComplianceCertificate,
+            generate_certificate,
+            verify_certificate,
+        )
 
         assert ComplianceCertificate is not None
         assert generate_certificate is not None
+        assert verify_certificate is not None

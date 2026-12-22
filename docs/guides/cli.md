@@ -129,7 +129,7 @@ tb-validate --compare cuda rocm --model ./model.pt
 |------|-------------|---------|
 | `--otel` | Emit validation results as OpenTelemetry spans | false |
 | `--otel-endpoint` | OTLP endpoint URL (e.g. Langfuse, W&B, Honeycomb) | `OTEL_EXPORTER_OTLP_ENDPOINT` env |
-| `--cert` | Generate compliance certificate (SHA256 signed pass/fail) | false |
+| `--cert FILE` | Save a pass/fail compliance certificate after `--compare`. HMAC-SHA256 signed over every field when `TORCHBRIDGE_CERT_KEY` is set; otherwise an unkeyed SHA-256 checksum, which detects corruption but not deliberate edits. Check with `torchbridge.testing.verify_certificate()` | off |
 
 **Examples:**
 
