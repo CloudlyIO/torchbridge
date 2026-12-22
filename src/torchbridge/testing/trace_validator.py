@@ -3,9 +3,9 @@
 Multi-Step Trace Validator
 
 Runs N sequential forward passes on two hardware backends and tracks per-step
-numerical divergence. Detects the compounding divergence pattern specific to
-agentic AI: a small single-step divergence can grow across reasoning steps
-until backends branch semantically.
+numerical divergence. Both backends receive the identical input at every step,
+so each step's diff is the cross-backend difference on a shared context; it is
+not error that either backend has carried forward from its own earlier output.
 
 The largest amplification measured so far is 10.75x — Qwen3-0.6B, A10G vs
 CPU, bfloat16, 50 autoregressive steps. Higher values are expected at larger
@@ -16,9 +16,12 @@ scripts/paper/build_tables.py renders the real figures from the result files.
 Two modes:
 - Standard (autoregressive=False): same input repeated N times. Measures
   run-to-run cross-backend consistency. Divergence does NOT propagate.
-- Autoregressive (autoregressive=True): greedy token from backend_a appended
-  to the input sequence at each step. Simulates actual LLM generation where
-  step k's output becomes step k+1's input. Divergence propagates.
+- Autoregressive (autoregressive=True): backend_a's greedy token is appended
+  to the input sequence at each step, and that same sequence is fed to both
+  backends (teacher-forced from backend_a). Measures cross-backend difference
+  as the shared context grows by one token per step. backend_b's output is
+  never fed back, so its divergence does NOT propagate and the backends
+  cannot branch onto different token sequences.
 
 Usage::
 
