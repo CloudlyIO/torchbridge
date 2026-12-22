@@ -15,6 +15,8 @@ import time
 import torch
 import torch.nn as nn
 
+from torchbridge.backends.compile_compatibility import torchscript_available
+
 logger = logging.getLogger(__name__)
 
 
@@ -197,10 +199,14 @@ Examples:
         if path.exists():
             try:
                 # Try TorchScript first to avoid UserWarning for .pt archives.
-                try:
-                    model = torch.jit.load(model_path, map_location="cpu")
-                except Exception:
-                    model = torch.load(  # nosec B614 - user controls path; jit.load attempted first
+                model = None
+                if torchscript_available():
+                    try:
+                        model = torch.jit.load(model_path, map_location="cpu")
+                    except Exception:
+                        model = None
+                if model is None:
+                    model = torch.load(  # nosec B614 - user controls path; jit.load attempted first when available
                         model_path, map_location="cpu", weights_only=not trust_source
                     )
                 if hasattr(model, "eval"):

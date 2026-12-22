@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+from torchbridge.backends.compile_compatibility import torchscript_available
 from torchbridge.cli.benchmark import BenchmarkCommand, BenchmarkResult
 
 
@@ -131,6 +132,10 @@ class TestBenchmarkCommand:
         )
         assert optimized is model  # Should be same model
 
+    @pytest.mark.skipif(
+        not torchscript_available(),
+        reason="torch.jit.trace/load are not available in this torch (e.g. 2.16)",
+    )
     def test_apply_optimization_jit(self):
         """Test applying JIT optimization."""
         model = torch.nn.Linear(10, 1).eval()

@@ -20,6 +20,8 @@ from typing import Any
 import torch
 import torch.nn as nn
 
+from torchbridge.backends.compile_compatibility import torchscript_available
+
 logger = logging.getLogger(__name__)
 
 
@@ -418,22 +420,39 @@ def _load_model_file(path: str) -> nn.Module:
     # Try TorchScript first (torch.jit.load), then fall back to pickled nn.Module.
     # Using torch.jit.load directly avoids a UserWarning when the file is a
     # TorchScript archive (zip file), which torch.load would otherwise emit.
+    # TorchScript is optional: torch 2.16 has no torch.jit.load/trace.
+    has_torchscript = torchscript_available()
+    if has_torchscript:
+        try:
+            return torch.jit.load(path, map_location="cpu")
+        except Exception:
+            pass
     try:
-        return torch.jit.load(path, map_location="cpu")
-    except Exception:
-        pass
-    try:
-        loaded = torch.load(path, map_location="cpu", weights_only=False)  # nosec B614 - caller controls path; jit.load attempted first
+        loaded = torch.load(path, map_location="cpu", weights_only=False)  # nosec B614 - caller controls path; jit.load attempted first when available
     except AttributeError as e:
+        advice = (
+            "Run from a directory or environment where the model's class can be "
+            "imported (torch.save(model, path) pickles a reference to it)."
+        )
+        if has_torchscript:
+            advice += (
+                "\nOr save as TorchScript instead:\n"
+                "  traced = torch.jit.trace(model, sample_input)\n"
+                "  traced.save('model.pt')"
+            )
         raise RuntimeError(
             f"Cannot load model: {e}\n"
             "This usually means the model class is not importable from this context.\n"
-            "Save as TorchScript instead:\n"
-            "  traced = torch.jit.trace(model, sample_input)\n"
-            "  traced.save('model.pt')"
+            f"{advice}"
         ) from e
     except Exception as e:
-        raise RuntimeError(f"Cannot open model file: {e}") from e
+        hint = ""
+        if not has_torchscript:
+            hint = (
+                f"\nIf this is a TorchScript archive (torch.jit.save), it cannot be "
+                f"loaded: TorchScript is not available in torch {torch.__version__}."
+            )
+        raise RuntimeError(f"Cannot open model file: {e}{hint}") from e
     if isinstance(loaded, nn.Module):
         return loaded
     if isinstance(loaded, dict):
@@ -1693,12 +1712,12 @@ Examples:
         # Export format checks
         start = time.time()
         export_formats = []
-        try:
-            torch.jit.trace(torch.nn.Linear(10, 1).eval(), torch.randn(1, 10))
-            export_formats.append("TorchScript")
-        except Exception:
-            logger.debug("TorchScript tracing check failed", exc_info=True)
-            pass
+        if torchscript_available():
+            try:
+                torch.jit.trace(torch.nn.Linear(10, 1).eval(), torch.randn(1, 10))
+                export_formats.append("TorchScript")
+            except Exception:
+                logger.debug("TorchScript tracing check failed", exc_info=True)
 
         try:
             import safetensors  # noqa: F401

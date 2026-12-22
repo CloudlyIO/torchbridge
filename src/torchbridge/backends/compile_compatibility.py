@@ -14,7 +14,13 @@ Modes:
                      powerful hardware (Hopper, Blackwell, CDNA3/4).
   "reduce-overhead" — fast compile, good runtime; safe default for everything
                       else (Ampere, Ada, CDNA2, CPU, TPU, Trainium).
+
+It also answers whether the installed torch still offers TorchScript
+(``torchscript_available``); torch 2.16 dropped ``torch.jit.trace`` and
+``torch.jit.load`` while keeping the ``torch.jit.ScriptModule`` classes.
 """
+
+import torch
 
 from torchbridge.core.config import AMDArchitecture, HardwareBackend, NVIDIAArchitecture
 
@@ -55,8 +61,19 @@ class CompileCompatibility:
         return dict(_COMPILE_MODE_MATRIX)
 
 
+def torchscript_available() -> bool:
+    """Return True if this torch can trace and load TorchScript.
+
+    Checks for the functions TorchBridge actually calls (``torch.jit.trace``
+    and ``torch.jit.load``) rather than the torch version, so the answer stays
+    right if they come back or move. torch 2.16.0 has neither.
+    """
+    return hasattr(torch.jit, "trace") and hasattr(torch.jit, "load")
+
+
 __all__ = [
     "CompileCompatibility",
+    "torchscript_available",
     "_COMPILE_MODE_MATRIX",
     "_DEFAULT_COMPILE_MODE",
 ]

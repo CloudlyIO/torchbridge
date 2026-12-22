@@ -14,7 +14,10 @@ from pathlib import Path
 
 import torch
 
-from torchbridge.backends.compile_compatibility import CompileCompatibility
+from torchbridge.backends.compile_compatibility import (
+    CompileCompatibility,
+    torchscript_available,
+)
 
 
 @dataclass
@@ -623,12 +626,14 @@ Examples:
             # Try to load from file
             if Path(model_name).exists():
                 # Try TorchScript first to avoid UserWarning for .pt archives.
-                try:
-                    return torch.jit.load(model_name, map_location=device).eval()
-                except Exception:
-                    return torch.load(
-                        model_name, map_location=device, weights_only=True
-                    ).eval()
+                if torchscript_available():
+                    try:
+                        return torch.jit.load(model_name, map_location=device).eval()
+                    except Exception:
+                        pass
+                return torch.load(
+                    model_name, map_location=device, weights_only=True
+                ).eval()
             else:
                 raise ValueError(
                     f"Model '{model_name}' not found as a file or predefined name. "
@@ -666,6 +671,12 @@ Examples:
         if level == "basic":
             return model_copy.eval()
         elif level == "jit":
+            if not torchscript_available():
+                raise RuntimeError(
+                    f"Optimization level 'jit' needs TorchScript (torch.jit.trace), "
+                    f"which is not available in torch {torch.__version__}. "
+                    "Use level 'compile' instead, e.g. --levels basic,compile."
+                )
             sample_input = torch.randn(input_shape, device=device)
             return torch.jit.trace(model_copy, sample_input)
         elif level == "compile":

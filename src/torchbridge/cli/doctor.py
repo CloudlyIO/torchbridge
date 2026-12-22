@@ -14,6 +14,7 @@ from dataclasses import dataclass
 import torch
 
 import torchbridge
+from torchbridge.backends.compile_compatibility import torchscript_available
 
 
 @dataclass
@@ -448,24 +449,39 @@ Examples:
             )
 
         # TorchScript
-        try:
-            test_model = torch.nn.Linear(10, 1)
-            test_input = torch.randn(1, 10)
-            torch.jit.trace(test_model, test_input)
-            results.append(
-                DiagnosticResult(
-                    "TorchScript", "pass", "TorchScript JIT ( Available and working)"
-                )
-            )
-        except Exception as e:
+        if not torchscript_available():
             results.append(
                 DiagnosticResult(
                     "TorchScript",
                     "warning",
-                    f"TorchScript issues detected ({e})",
-                    recommendation="Check for model compatibility issues",
+                    f"TorchScript not available in torch {torch.__version__} "
+                    "(torch.jit.trace/load are missing)",
+                    recommendation="Use torch.compile instead (tb-benchmark --levels "
+                    "basic,compile); TorchScript export and the 'jit' level "
+                    "need a torch that provides torch.jit.trace",
                 )
             )
+        else:
+            try:
+                test_model = torch.nn.Linear(10, 1)
+                test_input = torch.randn(1, 10)
+                torch.jit.trace(test_model, test_input)
+                results.append(
+                    DiagnosticResult(
+                        "TorchScript",
+                        "pass",
+                        "TorchScript JIT ( Available and working)",
+                    )
+                )
+            except Exception as e:
+                results.append(
+                    DiagnosticResult(
+                        "TorchScript",
+                        "warning",
+                        f"TorchScript issues detected ({e})",
+                        recommendation="Check for model compatibility issues",
+                    )
+                )
 
         return results
 
