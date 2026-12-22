@@ -7,6 +7,9 @@ import os
 import tempfile
 from unittest.mock import MagicMock, patch
 
+import pytest
+
+from torchbridge.backends.compile_compatibility import torchscript_available
 from torchbridge.cli.doctor import DiagnosticResult, DoctorCommand
 
 
@@ -200,6 +203,10 @@ class TestDoctorCommand:
         assert compile_result is not None
         assert compile_result.status == "pass"
 
+    @pytest.mark.skipif(
+        not torchscript_available(),
+        reason="torch.jit.trace/load are not available in this torch (e.g. 2.16)",
+    )
     def test_check_optimization_frameworks_torchscript(self):
         """Test TorchScript availability."""
         results = DoctorCommand._check_optimization_frameworks(verbose=False)

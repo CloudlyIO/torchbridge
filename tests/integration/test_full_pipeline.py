@@ -10,6 +10,8 @@ import pytest
 import torch
 import torch.nn as nn
 
+from torchbridge.backends.compile_compatibility import torchscript_available
+
 
 class SimpleTransformerBlock(nn.Module):
     """Simple transformer block for testing."""
@@ -72,6 +74,10 @@ class TestFullOptimizationPipeline:
             # torch.compile may not work on all platforms
             pytest.skip(f"torch.compile not available: {e}")
 
+    @pytest.mark.skipif(
+        not torchscript_available(),
+        reason="torch.jit.trace/load are not available in this torch (e.g. 2.16)",
+    )
     def test_torchscript_export_and_load(self, model, sample_input, tmp_path):
         """Test TorchScript export and reload."""
         model.eval()

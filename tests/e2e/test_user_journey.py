@@ -13,6 +13,7 @@ import pytest
 import torch
 
 import torchbridge
+from torchbridge.backends.compile_compatibility import torchscript_available
 
 
 class TestUserJourney:
@@ -78,15 +79,30 @@ class TestUserJourney:
         assert validator is not None
 
         # --- Step 7: Export ---
+        # TorchScript when this torch has it (torch 2.16 does not); otherwise
+        # the state dict, reloaded into a fresh model of the same shape.
         export_path = tmp_path / "journey_model.pt"
-        scripted = torch.jit.trace(model, sample_input)
-        scripted.save(str(export_path))
+        if torchscript_available():
+            scripted = torch.jit.trace(model, sample_input)
+            scripted.save(str(export_path))
+        else:
+            torch.save(model.state_dict(), str(export_path))
 
         assert export_path.exists()
         assert export_path.stat().st_size > 0
 
         # Verify exported model
-        loaded = torch.jit.load(str(export_path))
+        if torchscript_available():
+            loaded = torch.jit.load(str(export_path))
+        else:
+            loaded = torch.nn.Sequential(
+                torch.nn.Linear(256, 512),
+                torch.nn.GELU(),
+                torch.nn.Linear(512, 256),
+                torch.nn.LayerNorm(256),
+            )
+            loaded.load_state_dict(torch.load(str(export_path), weights_only=True))
+            loaded.eval()
         with torch.no_grad():
             loaded_output = loaded(sample_input)
         load_diff = torch.abs(output_original - loaded_output).max().item()
