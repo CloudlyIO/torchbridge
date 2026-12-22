@@ -309,3 +309,78 @@ class TestModelPathPrivacy:
             if getattr(a, "dest", None) == "otel_endpoint"
         )
         assert "data-retention" in action.help
+
+
+class TestCertOtelOutsideSinglePassCompare:
+    """--cert and --otel are refused where nothing would honour them (#143).
+
+    Only the single-pass --compare path writes the certificate and exports the
+    span. With --trace or --compare-records they used to be accepted and then
+    dropped, with exit 0 and no file. Driven through main() so the real parser
+    is in the loop; the trace and record runs themselves are stubbed.
+    """
+
+    @staticmethod
+    def _main(argv):
+        from torchbridge.cli.validate import main
+
+        ran = []
+
+        def fake_run(a):
+            ran.append(a)
+            return 0
+
+        with (
+            patch("sys.argv", ["tb-validate", *argv]),
+            patch.object(ValidateCommand, "_run_trace", staticmethod(fake_run)),
+            patch.object(
+                ValidateCommand, "_compare_saved_records", staticmethod(fake_run)
+            ),
+        ):
+            rc = main()
+        return rc, ran
+
+    def test_trace_with_cert_is_refused(self, tmp_path, capsys):
+        cert = tmp_path / "trace_cert.json"
+        rc, ran = self._main(
+            ["--compare", "cpu", "cpu", "--trace", "--steps", "2", "--cert", str(cert)]
+        )
+        assert rc == 1
+        assert ran == []
+        assert not cert.exists()
+        assert "--cert is not supported with --trace" in capsys.readouterr().out
+
+    def test_trace_with_otel_is_refused(self, capsys):
+        rc, ran = self._main(["--compare", "cpu", "cpu", "--trace", "--otel"])
+        assert rc == 1
+        assert ran == []
+        assert "--otel is not supported with --trace" in capsys.readouterr().out
+
+    def test_compare_records_with_cert_is_refused(self, tmp_path, capsys):
+        cert = tmp_path / "records_cert.json"
+        rc, ran = self._main(
+            ["--compare-records", "a.json", "b.json", "--cert", str(cert)]
+        )
+        assert rc == 1
+        assert ran == []
+        assert not cert.exists()
+        out = capsys.readouterr().out
+        assert "--cert is not supported with --compare-records" in out
+
+    def test_compare_records_with_otel_is_refused(self, capsys):
+        rc, ran = self._main(["--compare-records", "a.json", "b.json", "--otel"])
+        assert rc == 1
+        assert ran == []
+        out = capsys.readouterr().out
+        assert "--otel is not supported with --compare-records" in out
+
+    def test_trace_without_cert_or_otel_still_runs(self):
+        rc, ran = self._main(["--compare", "cpu", "cpu", "--trace", "--steps", "2"])
+        assert rc == 0
+        assert len(ran) == 1
+
+    def test_single_pass_compare_still_writes_cert(self, tmp_path):
+        cert = tmp_path / "compare_cert.json"
+        rc, _ = self._main(["--compare", "cpu", "cpu", "--cert", str(cert)])
+        assert rc == 0
+        assert cert.exists()

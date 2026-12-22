@@ -725,7 +725,26 @@ Examples:
         # bare truth test also fires on anything non-empty, which includes the
         # MagicMock that several CLI tests pass as args.
         records = getattr(args, "compare_records", None)
-        if isinstance(records, (list, tuple)) and len(records) == 2:
+        has_records = isinstance(records, (list, tuple)) and len(records) == 2
+
+        # --cert and --otel are read only by the single-pass --compare path.
+        # The trace and saved-record paths never look at them, so accepting
+        # them there would write no certificate and export no span, silently.
+        if has_records or (has_pair and tracing):
+            mode = "--compare-records" if has_records else "--trace"
+            cert = getattr(args, "cert", None)
+            for flag, given in (
+                ("--cert", isinstance(cert, str) and bool(cert)),
+                ("--otel", getattr(args, "otel", False) is True),
+            ):
+                if given:
+                    print(
+                        f"Error: {flag} is not supported with {mode} yet; "
+                        f"use it with a single-pass --compare BACKEND1 BACKEND2"
+                    )
+                    return 1
+
+        if has_records:
             return ValidateCommand._compare_saved_records(args)
 
         # --compare short-circuits the standard pipeline
