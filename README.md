@@ -93,7 +93,7 @@ print(f"Validation: {results.passed}/{results.total_tests} tests passed")
 | **Compatibility matrices** | 13 empirically-sourced matrices: `(backend, architecture) → optimal quant format / attention kernel / adapter method / FSDP strategy / torch.compile mode` |
 | **Config advisory** | `tb-advisor` — FSDP, quantization, KV cache, speculative decoding, disaggregated fleet (`--mode disaggregated`), heterogeneous clusters (`--mode heterogeneous`) |
 | **Backend detection** | Hardware identification, capability queries, priority chain across NVIDIA/AMD/Trainium/TPU/CPU |
-| **Tolerance DB** | 442 entries, 3-level fallback, `--model-family` flag — 13 model families × 13 backends (fp16 omitted for XLA/Trainium); tolerances sourced from real Qwen3-0.6B runs across 5 validated platforms |
+| **Tolerance DB** | 442 entries, 3-level fallback, `--model-family` flag — 13 model families × 13 backends (fp16 omitted for XLA/Trainium); 0 measured (no row has a committed run behind it yet), 14 unsourced (decoder-small on cuda, rocm, mps, trainium, cpu; no committed run behind them yet), 376 derived by scaling, 52 unverified (xla, trainium2) |
 | **CLI diagnostics** | `tb-doctor`, `tb-validate`, `tb-advisor`, `tb-speculate`, `tb-cache`, `tb-adapter`, `tb-quantize`, `tb-migrate`, `tb-benchmark`, `tb-checkpoint` |
 
 ## What TorchBridge Is NOT

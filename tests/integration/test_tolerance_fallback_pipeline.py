@@ -98,7 +98,7 @@ class TestCustomTolerancePipeline:
         # CPU vs CPU on non-trivial model can have floating point differences
         # With atol=0.0 strictly, any difference fails. Use 1e-15 for robustness.
         tight_entry = ToleranceEntry(
-            atol=0.0, rtol=0.0, source="measured", notes="strict"
+            atol=0.0, rtol=0.0, source="derived", notes="strict"
         )
         with patch(
             "torchbridge.testing.tolerance_db.ToleranceDB.get",
@@ -129,6 +129,7 @@ class TestCustomTolerancePipeline:
             rtol=5e-4,
             source="measured",
             notes="integration-test",
+            run_ref="results/paper1/x.json; custom_hw; float16; max_diff=1e-3",
         )
         tol = db.get("custom_hw", "float16", model_family="decoder-small")
         assert tol.atol == 2e-3

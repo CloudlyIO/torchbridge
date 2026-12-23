@@ -1476,8 +1476,17 @@ class TestUnmeasuredToleranceIsSurfaced:
             dtype="float32",
         ).run(torch.randn(1, 8), steps=2)
 
-    def test_measured_backend_is_marked_measured(self):
-        assert self._run("cuda").to_dict()["atol_source"] == "measured"
+    def test_table_backend_is_marked_unsourced(self):
+        """cuda has a table row but no committed run behind it (#141)."""
+        assert self._run("cuda").to_dict()["atol_source"] == "unsourced"
+
+    def test_unsourced_is_warned_about(self, caplog):
+        import logging
+
+        with caplog.at_level(logging.WARNING):
+            self._run("cuda")
+        joined = " ".join(r.message.lower() for r in caplog.records)
+        assert "unsourced" in joined
 
     def test_unmeasured_backend_is_marked_fallback(self):
         """A backend the table has never seen, so the default is all there is."""
@@ -1529,7 +1538,7 @@ class TestBackendAliasesShareOneToleranceKey:
     def test_an_unrelated_backend_is_untouched(self):
         atol, source = self._atol("cuda")
         assert atol == pytest.approx(1.0e-4)
-        assert source == "measured"
+        assert source == "unsourced"
 
 
 class TestNormalRunRecordsProvenance:
@@ -1943,6 +1952,9 @@ class TestUnverifiedXlaToleranceIsNotCalledMeasured:
     the current release. Nor does any of this turn on the report files being
     absent from the repository: ``reports/cloud_validation/`` is gitignored by
     policy, so their absence is evidence of nothing.
+
+    The other backends were later relabelled "unsourced" (#141): nothing
+    committed reproduces their rows either. They do not report "fallback".
     """
 
     @pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
@@ -1990,18 +2002,18 @@ class TestUnverifiedXlaToleranceIsNotCalledMeasured:
             assert db.get("trainium2", dtype).atol == db.get("trainium", dtype).atol
 
     @pytest.mark.parametrize("backend", ["cuda", "rocm", "cpu", "mps", "trainium"])
-    def test_other_backends_keep_their_labels(self, backend):
-        """Guards the blast radius: only xla and trainium2 change.
+    def test_other_backends_are_unsourced_not_fallback(self, backend):
+        """Guards the blast radius: only xla and trainium2 report "fallback".
 
-        ``rocm`` is the one worth naming. Read cloud-validation.md's status
-        table alone and it looks unverified (PENDING); v0.5.67 records a real
-        MI300X run with numbers. It stays measured, and this asserts that — a
-        relabelling that swept up rocm would silently reclassify the backend
-        the headline cross-vendor comparison is judged against.
+        These rows were later found to have no committed run either (#141) and
+        are labelled "unsourced" — a table value with no run on record, which
+        is not the same claim as the unverified xla/trainium2 rows. ``rocm`` is
+        the one worth naming: its only recorded max_diff (3.65e-02, v0.5.67)
+        exceeds all three of its atols, so it cannot be called measured.
         """
         from torchbridge.testing.tolerance_db import ToleranceDB
 
-        assert ToleranceDB().get(backend, "float32").source == "measured"
+        assert ToleranceDB().get(backend, "float32").source == "unsourced"
 
     def test_a_trace_on_xla_warns_about_the_tolerance(self, caplog):
         """The warning already exists for fallback entries; this makes the xla

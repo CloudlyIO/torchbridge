@@ -501,7 +501,7 @@ class TestNonTraceCompareUsesTheCanonicalKey:
         from torchbridge.testing.trace_validator import _tolerance_key
 
         entry = ToleranceDB().get(_tolerance_key(alias), "float32")
-        assert entry.source == "measured"
+        assert entry.source == "unsourced"
         assert entry.atol != 1e-3
 
     def test_tpu_reaches_the_xla_row_even_though_it_is_unverified(self):

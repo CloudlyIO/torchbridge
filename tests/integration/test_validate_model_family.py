@@ -131,9 +131,9 @@ class TestModelFamilyToleranceEffect:
         enc_tol = self._run_compare(model_family="encoder")
         assert enc_tol.atol < default_tol.atol
 
-    def test_decoder_small_source_is_measured(self):
+    def test_decoder_small_source_is_unsourced(self):
         tol = self._run_compare(model_family="decoder-small")
-        assert tol.source == "measured"
+        assert tol.source == "unsourced"
 
     def test_decoder_large_source_is_derived(self):
         tol = self._run_compare(model_family="decoder-large")
