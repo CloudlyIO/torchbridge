@@ -63,23 +63,25 @@ def test_all_decoder_small_backends_have_float32():
 
 
 # ---------------------------------------------------------------------------
-# 2. Core backends must have at least one "measured" entry
+# 2. Core backends must have a table entry, not a fallback
 # ---------------------------------------------------------------------------
 
 
-def test_measured_entries_exist_for_core_backends():
-    """cuda, rocm, mps, and cpu must all have at least one measured entry
-    (source == 'measured') for the decoder-small family."""
+def test_core_backends_are_measured_or_unsourced():
+    """cuda, rocm, mps, cpu and trainium carry a decoder-small table row.
+
+    Until #141 these were asserted "measured"; none has a committed run behind
+    it, so they are "unsourced". A row may only become "measured" with a
+    run_ref. Either way it must not degrade to "derived" or "fallback"."""
     db = ToleranceDB()
-    not_measured = []
+    wrong = []
     for backend in MEASURED_BACKENDS:
         entry = db.get(backend, "float32", model_family="decoder-small")
-        if entry.source != "measured":
-            not_measured.append(backend)
-    assert not not_measured, (
-        f"Expected source='measured' for decoder-small/float32 on: {not_measured}\n"
-        "These backends were validated on real hardware — source label must not be changed."
-    )
+        if entry.source not in ("measured", "unsourced"):
+            wrong.append((backend, entry.source))
+        elif entry.source == "measured" and not entry.run_ref:
+            wrong.append((backend, "measured without run_ref"))
+    assert not wrong, f"Unexpected decoder-small/float32 labels: {wrong}"
 
 
 # ---------------------------------------------------------------------------
@@ -180,14 +182,15 @@ def test_tolerance_db_get_never_raises_for_registered_keys():
 
 def test_all_family_entries_have_valid_source():
     """Every ToleranceEntry in _FAMILY_TOLERANCE_TABLE must have source in
-    {'measured', 'derived'} — 'fallback' is reserved for runtime miss paths."""
-    valid = {"measured", "derived"}
+    {'measured', 'unsourced', 'derived'} — 'fallback' is reserved for runtime
+    miss paths."""
+    valid = {"measured", "unsourced", "derived"}
     bad = [
         f"{fam}/{b}/{d} → source={entry.source!r}"
         for (fam, b, d), entry in _FAMILY_TOLERANCE_TABLE.items()
         if entry.source not in valid
     ]
     assert not bad, (
-        "Invalid source labels found (only 'measured' or 'derived' allowed in table):\n"
-        + "\n".join(bad)
+        "Invalid source labels found (only 'measured', 'unsourced' or 'derived' "
+        "allowed in table):\n" + "\n".join(bad)
     )

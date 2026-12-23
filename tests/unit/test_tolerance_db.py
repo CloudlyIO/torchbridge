@@ -11,6 +11,8 @@ Covers:
   - Backward compatibility: get() without model_family still works
 """
 
+from pathlib import Path
+
 import pytest
 
 from torchbridge.testing.tolerance_db import (
@@ -29,8 +31,18 @@ from torchbridge.testing.tolerance_db import (
 
 class TestToleranceEntry:
     def test_valid_measured_source(self):
-        e = ToleranceEntry(atol=1e-4, rtol=1e-5, source="measured")
+        e = ToleranceEntry(
+            atol=1e-4,
+            rtol=1e-5,
+            source="measured",
+            run_ref="results/paper1/x.json; A10G; float32; max_diff=1e-5",
+        )
         assert e.source == "measured"
+
+    def test_valid_unsourced_source(self):
+        e = ToleranceEntry(atol=1e-4, rtol=1e-5, source="unsourced")
+        assert e.source == "unsourced"
+        assert e.run_ref == ""
 
     def test_valid_derived_source(self):
         e = ToleranceEntry(atol=1e-3, rtol=1e-4, source="derived")
@@ -45,7 +57,7 @@ class TestToleranceEntry:
             ToleranceEntry(atol=1e-4, rtol=1e-5, source="guessed")
 
     def test_notes_default_empty(self):
-        e = ToleranceEntry(atol=1e-4, rtol=1e-5, source="measured")
+        e = ToleranceEntry(atol=1e-4, rtol=1e-5, source="derived")
         assert e.notes == ""
 
     def test_notes_stored(self):
@@ -53,7 +65,7 @@ class TestToleranceEntry:
         assert e.notes == "test note"
 
     def test_atol_and_rtol_accessible(self):
-        e = ToleranceEntry(atol=2e-3, rtol=1e-4, source="measured")
+        e = ToleranceEntry(atol=2e-3, rtol=1e-4, source="derived")
         assert e.atol == 2e-3
         assert e.rtol == 1e-4
 
@@ -125,11 +137,11 @@ class TestBackwardCompatibility:
 
     def test_register_then_get_source_label(self):
         db = ToleranceDB()
-        # Overriding a known backend keeps source="measured" (reflects original provenance).
+        # Overriding a known backend keeps the built-in label (original provenance).
         # This is documented behavior — use register_family() for custom source labels.
         db.register("cuda", "float32", atol=9e-9, rtol=9e-9)
         tol = db.get("cuda", "float32")
-        assert tol.source == "measured"  # key still in _TOLERANCE_TABLE
+        assert tol.source == "unsourced"  # key still in _TOLERANCE_TABLE
 
     def test_extra_parameter_merged(self):
         extra = {("gaudi", "float32"): TolerancePair(atol=5e-3, rtol=5e-4)}
@@ -140,7 +152,13 @@ class TestBackwardCompatibility:
     def test_register_family_new_family_appears_in_families(self):
         db = ToleranceDB()
         db.register_family(
-            "custom-model", "cuda", "float32", 1e-5, 1e-6, source="measured"
+            "custom-model",
+            "cuda",
+            "float32",
+            1e-5,
+            1e-6,
+            source="measured",
+            run_ref="results/paper1/x.json; A10G; float32; max_diff=1e-5",
         )
         assert "custom-model" in db.families()
 
@@ -154,7 +172,7 @@ class TestFallbackChain:
     def test_family_hit_returns_family_entry(self):
         db = ToleranceDB()
         tol = db.get("cuda", "float32", model_family="decoder-small")
-        assert tol.source == "measured"
+        assert tol.source == "unsourced"
         assert tol.atol == 1e-4
 
     def test_unknown_family_falls_back_to_base(self):
@@ -193,10 +211,11 @@ class TestFallbackChain:
 
 
 class TestMeasuredEntries:
-    def test_decoder_small_cuda_float32_is_measured(self):
+    def test_decoder_small_cuda_float32_is_unsourced(self):
+        """Was "measured"; no committed run reproduces it (#141)."""
         db = ToleranceDB()
         tol = db.get("cuda", "float32", model_family="decoder-small")
-        assert tol.source == "measured"
+        assert tol.source == "unsourced"
 
     def test_decoder_small_cuda_float32_atol(self):
         db = ToleranceDB()
@@ -204,10 +223,10 @@ class TestMeasuredEntries:
         # Must match cloud validation worst-case (≤ 1e-4)
         assert tol.atol <= 1e-4
 
-    def test_decoder_small_rocm_float32_is_measured(self):
+    def test_decoder_small_rocm_float32_is_unsourced(self):
         db = ToleranceDB()
         tol = db.get("rocm", "float32", model_family="decoder-small")
-        assert tol.source == "measured"
+        assert tol.source == "unsourced"
 
     def test_decoder_small_xla_bfloat16_is_flagged_unverified(self):
         """Was asserted as "measured". The measurement it referred to cannot be
@@ -381,9 +400,14 @@ class TestAPI:
         assert "cuda" in backends
         assert "rocm" in backends
 
-    def test_is_measured_true_for_decoder_small(self):
+    def test_is_measured_false_for_unsourced_decoder_small(self):
         db = ToleranceDB()
-        assert db.is_measured("cuda", "float32", model_family="decoder-small")
+        assert not db.is_measured("cuda", "float32", model_family="decoder-small")
+
+    def test_is_measured_true_with_run_ref(self):
+        db = ToleranceDB()
+        db.register_family("fam", "cuda", "float32", 1e-4, 1e-5, run_ref="run-42")
+        assert db.is_measured("cuda", "float32", model_family="fam")
 
     def test_is_measured_false_for_derived(self):
         db = ToleranceDB()
@@ -391,8 +415,8 @@ class TestAPI:
 
     def test_is_measured_base_lookup(self):
         db = ToleranceDB()
-        # Base (cuda, float32) is in _TOLERANCE_TABLE → measured
-        assert db.is_measured("cuda", "float32")
+        # Base (cuda, float32) is in _TOLERANCE_TABLE but has no committed run
+        assert not db.is_measured("cuda", "float32")
 
     def test_is_measured_unknown_backend_false(self):
         db = ToleranceDB()
@@ -415,6 +439,7 @@ class TestAPI:
             rtol=9.9e-9,
             source="measured",
             notes="custom",
+            run_ref="results/paper1/x.json; A10G; float32; max_diff=1e-5",
         )
         tol = db.get("cuda", "float32", model_family="decoder-small")
         assert tol.atol == 9.9e-9
@@ -431,7 +456,8 @@ class TestAPI:
         d = db.to_dict()
         entry = d["decoder-small/cuda/float32"]
         assert "source" in entry
-        assert entry["source"] == "measured"
+        assert entry["source"] == "unsourced"
+        assert entry["run_ref"] == ""
 
 
 # ── v0.5.69: bounds validation and fallback warning ───────────────────────────
@@ -470,7 +496,7 @@ class TestRegisterBoundsValidation:
     def test_register_family_zero_values_ok(self):
         db = ToleranceDB()
         db.register_family(
-            "decoder-small", "cpu", "float64", atol=0.0, rtol=0.0, source="measured"
+            "decoder-small", "cpu", "float64", atol=0.0, rtol=0.0, source="derived"
         )
         tol = db.get("cpu", "float64", model_family="decoder-small")
         assert tol.atol == 0.0
@@ -496,7 +522,7 @@ class TestFallbackWarning:
             logging.WARNING, logger="torchbridge.testing.tolerance_db"
         ):
             tol = db.get("cuda", "float32")
-        assert tol.source in ("measured", "derived")
+        assert tol.source in ("measured", "unsourced", "derived")
         assert not any("fallback" in msg.lower() for msg in caplog.messages)
 
 
@@ -576,3 +602,146 @@ class TestPaper1ReferenceModels:
         from torchbridge.testing.tolerance_db import PAPER1_REFERENCE_MODELS
 
         assert PAPER1_REFERENCE_MODELS["decoder-small"] == "Qwen/Qwen3-0.6B"
+
+
+# ── #141: a "measured" row must point at a committed run ──────────────────────
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+# Every row relabelled from "measured" to "unsourced", with the value it had
+# before. Relabelling must not move a number: any change here changes verdicts.
+_RELABELLED_FAMILY_ROWS: dict[tuple[str, str, str], tuple[float, float]] = {
+    ("decoder-small", "cuda", "float32"): (1e-4, 1e-5),
+    ("decoder-small", "cuda", "float16"): (1e-3, 1e-3),
+    ("decoder-small", "cuda", "bfloat16"): (1e-2, 1e-3),
+    ("decoder-small", "rocm", "float32"): (1e-3, 1e-4),
+    ("decoder-small", "rocm", "float16"): (2e-3, 1e-3),
+    ("decoder-small", "rocm", "bfloat16"): (2e-2, 1e-3),
+    ("decoder-small", "mps", "float32"): (1e-4, 1e-5),
+    ("decoder-small", "mps", "float16"): (1e-3, 1e-3),
+    ("decoder-small", "mps", "bfloat16"): (1e-2, 1e-3),
+    ("decoder-small", "xla", "float32"): (0.5, 1e-2),
+    ("decoder-small", "xla", "bfloat16"): (0.5, 1e-2),
+    ("decoder-small", "cpu", "float32"): (1e-6, 1e-6),
+    ("decoder-small", "cpu", "float16"): (1e-4, 1e-4),
+    ("decoder-small", "cpu", "bfloat16"): (1e-3, 1e-4),
+    ("decoder-small", "trainium", "float32"): (1e-4, 1e-5),
+    ("decoder-small", "trainium", "bfloat16"): (1e-2, 1e-3),
+}
+_RELABELLED_BASE_ROWS: dict[tuple[str, str], tuple[float, float]] = {
+    (b, d): v for (_, b, d), v in _RELABELLED_FAMILY_ROWS.items() if b != "xla"
+}
+
+
+def _run_ref_problem(ref: str) -> str:
+    """Empty if ``ref`` names a file committed in the repo, else the reason."""
+    path = ref.split(";")[0].strip()
+    if not path:
+        return f"run_ref {ref!r} names no artifact"
+    if not (_REPO_ROOT / path).is_file():
+        return f"run_ref {ref!r}: no such file in the repository"
+    return ""
+
+
+def _all_lookups() -> list[ToleranceEntry]:
+    from torchbridge.testing import tolerance_db as t
+
+    db = ToleranceDB()
+    entries = [db.get(b, d) for (b, d) in t._TOLERANCE_TABLE]
+    entries += [db.get(b, d, model_family=f) for (f, b, d) in t._FAMILY_TOLERANCE_TABLE]
+    entries += list(t._FAMILY_TOLERANCE_TABLE.values())
+    return entries
+
+
+class TestMeasuredProvenance:
+    def test_measured_without_run_ref_raises(self):
+        with pytest.raises(ValueError, match="run_ref"):
+            ToleranceEntry(atol=1e-4, rtol=1e-5, source="measured")
+
+    def test_measured_with_blank_run_ref_raises(self):
+        with pytest.raises(ValueError, match="run_ref"):
+            ToleranceEntry(atol=1e-4, rtol=1e-5, source="measured", run_ref="  ")
+
+    def test_register_family_measured_without_run_ref_raises(self):
+        db = ToleranceDB()
+        with pytest.raises(ValueError, match="run_ref"):
+            db.register_family(
+                "decoder-small", "cuda", "float32", 1e-4, 1e-5, "measured"
+            )
+
+    def test_register_family_default_source_follows_run_ref(self):
+        db = ToleranceDB()
+        db.register_family("fam-a", "cuda", "float32", 1e-4, 1e-5)
+        db.register_family("fam-b", "cuda", "float32", 1e-4, 1e-5, run_ref="run-42")
+        assert db.get("cuda", "float32", model_family="fam-a").source == "unsourced"
+        measured = db.get("cuda", "float32", model_family="fam-b")
+        assert measured.source == "measured"
+        assert measured.run_ref == "run-42"
+
+    def test_every_measured_entry_has_a_committed_run(self):
+        """The artifact a built-in "measured" row names must be in the repo."""
+        from torchbridge.testing import tolerance_db as t
+
+        refs = [e.run_ref for e in _all_lookups() if e.source == "measured"]
+        refs += list(t._MEASURED_RUN_REFS.values())
+        problems = [p for p in map(_run_ref_problem, refs) if p]
+        assert not problems, problems
+
+    def test_run_ref_check_is_not_vacuous(self):
+        """No built-in row is measured today, so the check above iterates over
+        nothing. Pin that the check itself accepts a committed artifact and
+        rejects a missing one, so it bites the moment a row is promoted."""
+        real = "results/paper1/qwen3-0.6b_cuda_a10g_vs_cpu_float32.json"
+        assert _run_ref_problem(f"{real}; A10G; float32; max_diff=1.03e-04") == ""
+        assert _run_ref_problem("results/paper1/missing.json; A10G; float32")
+        assert _run_ref_problem("; A10G; float32")
+
+    def test_only_listed_keys_are_measured(self):
+        from torchbridge.testing import tolerance_db as t
+
+        db = ToleranceDB()
+        for b, d in t._TOLERANCE_TABLE:
+            expected = (b, d) in t._MEASURED_RUN_REFS
+            assert (db.get(b, d).source == "measured") is expected, (b, d)
+
+    @pytest.mark.parametrize("key", sorted(_RELABELLED_FAMILY_ROWS))
+    def test_relabelled_family_row_keeps_its_value(self, key):
+        fam, b, d = key
+        tol = ToleranceDB().get(b, d, model_family=fam)
+        assert (tol.atol, tol.rtol) == _RELABELLED_FAMILY_ROWS[key]
+        # xla keeps its earlier "fallback" (unverified); the rest are unsourced.
+        assert tol.source == ("fallback" if b == "xla" else "unsourced")
+
+    @pytest.mark.parametrize("key", sorted(_RELABELLED_BASE_ROWS))
+    def test_relabelled_base_row_keeps_its_value(self, key):
+        tol = ToleranceDB().get(*key)
+        assert (tol.atol, tol.rtol) == _RELABELLED_BASE_ROWS[key]
+        assert tol.source == "unsourced"
+
+    def test_readme_counts_match_the_database(self):
+        """README's Tolerance DB row states the label counts; keep it honest."""
+        import re
+        from collections import Counter
+
+        from torchbridge.testing import tolerance_db as t
+
+        db = ToleranceDB()
+        fam = t._FAMILY_TOLERANCE_TABLE
+        counts = Counter(db.get(b, d, model_family=f).source for (f, b, d) in fam)
+        row = next(
+            line
+            for line in (_REPO_ROOT / "README.md").read_text().splitlines()
+            if line.startswith("| **Tolerance DB** |")
+        )
+        stated = {
+            "total": r"(\d+) entries",
+            "measured": r"(\d+) measured",
+            "unsourced": r"(\d+) unsourced",
+            "derived": r"(\d+) derived",
+            "fallback": r"(\d+) unverified",
+        }
+        for label, pattern in stated.items():
+            match = re.search(pattern, row)
+            assert match, f"README Tolerance DB row does not state {label}"
+            actual = len(fam) if label == "total" else counts[label]
+            assert int(match.group(1)) == actual, label

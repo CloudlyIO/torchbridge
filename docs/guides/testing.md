@@ -152,7 +152,8 @@ db.register("mi350x", "float16", atol=1e-3, rtol=1e-3)
 db.register_family(
     "decoder-small", "mi350x", "float16",
     atol=1e-3, rtol=1e-3,
-    source="measured",
+    source="measured",  # requires run_ref; omit both to register as "unsourced"
+    run_ref="results/mi350x_qwen3-0.6b_float16.json; MI350X; float16; max_diff=4.1e-4",
     notes="measured on MI350X; Qwen3-0.6B; 2026-04-07",
 )
 ```

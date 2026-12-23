@@ -115,7 +115,7 @@ class TraceValidationResult:
     """The absolute tolerance actually applied — it decides every verdict below."""
 
     atol_source: str | None = None
-    """Where that tolerance came from: measured, derived, or fallback."""
+    """Where that tolerance came from: measured, unsourced, derived, or fallback."""
 
     rtol: float | None = None
     """The relative tolerance the database supplied. Recorded, not applied."""
@@ -985,6 +985,16 @@ def _lookup_tolerance(
             "Tolerance for backend %r / dtype %r is a fallback, not measured "
             "(atol=%s). Any pass or fail from this run is judged against an "
             "unmeasured default.",
+            backend,
+            dtype,
+            getattr(entry, "atol", "?"),
+        )
+    elif getattr(entry, "source", None) == "unsourced":
+        # A table value, but no committed run reproduces it (#141).
+        logger.warning(
+            "Tolerance for backend %r / dtype %r is unsourced: no committed run "
+            "is on record for it (atol=%s). Any pass or fail from this run is "
+            "judged against an untraced number.",
             backend,
             dtype,
             getattr(entry, "atol", "?"),

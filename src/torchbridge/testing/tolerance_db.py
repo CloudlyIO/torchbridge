@@ -9,8 +9,13 @@ Three-level fallback chain:
   (model_family, backend, dtype) → (backend, dtype) → _DEFAULT_TOLERANCE
 
 Source labels:
-  "measured"  — derived from worst-case max-diff observed on real hardware during
-                cloud validation with Qwen3-0.6B (see reports/cloud_validation/).
+  "measured"  — atol reproducible from a run committed to this repository. Such an
+                entry must carry ``run_ref`` (the artifact path, plus device, dtype
+                and the observed max_diff); ToleranceEntry rejects it otherwise.
+  "unsourced" — a value in the table with no committed run behind it. The
+                decoder-small rows and the base (backend, dtype) table were
+                described as measured on Qwen3-0.6B during cloud validation, but
+                those reports were never committed — see _MEASURED_RUN_REFS.
   "derived"   — scaled from measured entries using the accumulated-error model:
                   decoder-medium: atol × 2  (2× layers → ~2× accumulated FP error)
                   decoder-large:  atol × 4
@@ -22,6 +27,7 @@ Source labels:
   "fallback"  — returned when the requested backend is not in the base tolerance
                 table and the global _DEFAULT_TOLERANCE is used instead. Callers
                 can check entry.source == "fallback" to detect unsupported backends.
+                Also returned for the backends in _UNVERIFIED_KEYS.
 """
 
 from __future__ import annotations
@@ -36,7 +42,7 @@ logger = logging.getLogger(__name__)
 # Public types
 # ---------------------------------------------------------------------------
 
-_VALID_SOURCES = frozenset({"measured", "derived", "fallback"})
+_VALID_SOURCES = frozenset({"measured", "unsourced", "derived", "fallback"})
 
 
 @dataclass(frozen=True)
@@ -57,20 +63,31 @@ class ToleranceEntry:
     Attributes:
         atol: Absolute tolerance threshold.
         rtol: Relative tolerance threshold.
-        source: ``"measured"`` if derived from real-hardware validation;
-            ``"derived"`` if scaled from a measured baseline.
+        source: ``"measured"`` if reproducible from a recorded run (requires
+            ``run_ref``); ``"unsourced"`` if no run is on record;
+            ``"derived"`` if scaled from another row; ``"fallback"`` if the
+            safe default or an unverified backend was used.
         notes: Human-readable provenance note.
+        run_ref: The run a ``"measured"`` value comes from — for the built-in
+            tables, a repository-relative artifact path followed by device,
+            dtype and the observed max_diff. Empty for every other source.
     """
 
     atol: float
     rtol: float
     source: str
     notes: str = field(default="")
+    run_ref: str = field(default="")
 
     def __post_init__(self) -> None:
         if self.source not in _VALID_SOURCES:
             raise ValueError(
                 f"source must be one of {sorted(_VALID_SOURCES)!r}, got {self.source!r}"
+            )
+        if self.source == "measured" and not self.run_ref.strip():
+            raise ValueError(
+                'source="measured" requires run_ref (the artifact or run the '
+                'value comes from); use source="unsourced" if there is none'
             )
 
 
@@ -135,7 +152,8 @@ alongside it.
 
 
 # ---------------------------------------------------------------------------
-# Base tolerance table — (backend, dtype) — measured on Qwen3-0.6B
+# Base tolerance table — (backend, dtype) — seeded from Qwen3-0.6B runs that
+# were never committed; labelled "unsourced" by get() (see _MEASURED_RUN_REFS)
 # ---------------------------------------------------------------------------
 
 _UNVERIFIED_KEYS: frozenset[tuple[str, str]] = frozenset(
@@ -148,8 +166,8 @@ _UNVERIFIED_KEYS: frozenset[tuple[str, str]] = frozenset(
 )
 """Table entries whose measurement cannot be substantiated.
 
-``get()`` labels anything in ``_TOLERANCE_TABLE`` as ``"measured"`` purely by
-virtue of being there — membership *is* the evidence standard, and nothing ties
+``get()`` used to label anything in ``_TOLERANCE_TABLE`` as ``"measured"``
+purely by virtue of being there — membership *is* the evidence standard, and nothing ties
 a row to a run. Checked against the project's own
 ``docs/reference/cloud-validation.md``, which opens
 "**5/8 validated** — 4 GPU PASS, 1 Trainium PASS, 3 PENDING", three backends
@@ -170,23 +188,9 @@ do not survive that check:
     and the values are byte-identical to trainium1's. The file is stating that
     it copied them.
 
-Everything else keeps ``"measured"``, each with a run behind it:
-
-* ``cuda`` — A10G, T4, H100 NVL and L4, with max_diff recorded for each.
-* ``mps`` — max_diff 4.58e-05 (v0.5.31), 3.72e-05 (v0.5.100).
-* ``rocm`` — MI300X VF on ROCm 6.2, 25/25 API tests, max_diff 3.65e-02,
-  cos_sim 0.999678 (v0.5.67, 2026-03-10). The later "PENDING" in
-  cloud-validation.md refers to re-validation on the current release, not to
-  the absence of any run.
-* ``trainium`` — real NeuronCore, max_diff 2.77e-05, neuronx-cc reporting
-  "Compiler status PASS" (2026-07-22). Note that this run exists *because* an
-  earlier one had the same defect as the TPU one above — it compared CPU to CPU
-  until ``xm.mark_step()`` was added to flush to the chip.
-* ``cpu`` — the reference backend, measurable on any machine.
-
-The reports these numbers come from live under ``reports/cloud_validation/``,
-which is gitignored by policy. Their absence from the repository is therefore
-not evidence either way, and is not what any entry above turns on.
+The remaining backends were later checked against what *is* committed, and
+none of them has a run behind its rows either; they are labelled
+``"unsourced"`` — see :data:`_MEASURED_RUN_REFS`.
 
 Reporting ``"fallback"`` makes the trace validator warn, which is the correct
 signal for a number nobody can trace to a run.
@@ -196,6 +200,43 @@ returns the same atol either way; only the provenance label differs. Inventing
 replacement numbers would be the same mistake in the other direction. They
 should be re-measured on the real hardware and registered with ``register()``,
 and until then the database should not claim an evidence it does not have.
+"""
+
+_MEASURED_RUN_REFS: dict[tuple[str, str], str] = {}
+"""``(backend, dtype)`` rows of the base table, and of ``decoder-small``, that
+are reproducible from a committed run, mapped to that run.
+
+Each value reads ``"<repo-relative artifact path>; <device>; <dtype>;
+max_diff=<worst case>"``; the test suite checks that the path exists.
+
+Empty: no row qualifies. A row is ``"measured"`` only if its atol can be
+reproduced from an artifact in this repository and is not smaller than the
+worst case in it. The rows were seeded from cloud-validation reports under
+``reports/cloud_validation/``, which is gitignored and was never committed, so
+each was checked against what is:
+
+``cuda`` float32
+    ``results/paper1/qwen3-0.6b_cuda_a10g_vs_cpu_float32.json`` (A10G) is the
+    nearest artifact: step 1 max_diff 6.77e-05, worst step 1.03e-04 — over the
+    row's 1e-4. The row was not produced from it, and it does not bound it.
+``cuda`` float16 / bfloat16
+    Contradicted by the same A10G traces: step 1 (a single forward pass) is
+    3.13e-02 and 2.50e-01 against atols of 1e-3 and 1e-2, and every one of the
+    50 steps exceeds the row. Not re-derived here; changing the values would
+    change verdicts, so it is left to a single-forward measurement.
+``rocm``
+    No artifact. The only number on record (CHANGELOG, v0.5.67, MI300X) is
+    max_diff 3.65e-02, above all three rocm atols; the docs list MI300X as
+    pending.
+``mps``, ``trainium``
+    No artifact. One max_diff each in the docs, dtype not stated, standing in
+    for three and two dtype rows respectively; no bfloat16 run is on record.
+``cpu``
+    The reference backend. No artifact for any of its rows.
+
+**Relabelling changes no value and no verdict.** ``get()`` returns the same
+atol and rtol as before; only the label differs. To promote a row, commit the
+run and add it here with the artifact path, device, dtype and max_diff.
 """
 
 _TOLERANCE_TABLE: dict[tuple[str, str], TolerancePair] = {
@@ -234,23 +275,33 @@ _DEFAULT_TOLERANCE = TolerancePair(atol=1e-3, rtol=1e-4)
 # Family tolerance table — (model_family, backend, dtype)
 # ---------------------------------------------------------------------------
 #
-# decoder-small entries are "measured" (Qwen3-0.6B cloud validation, v0.5.31).
-# All other families are "derived" using the accumulated-error model documented
-# in the module docstring.
+# decoder-small entries are "unsourced": described as Qwen3-0.6B cloud
+# validation (v0.5.31), but no run is committed — see _MEASURED_RUN_REFS. All
+# other families are "derived" using the accumulated-error model documented in
+# the module docstring.
 #
 # XLA does not expose a float16 dtype — those entries are intentionally absent.
 # The lookup falls back to (backend, dtype) → _TOLERANCE_TABLE in that case.
 
 
-def _m(atol: float, rtol: float, notes: str = "") -> ToleranceEntry:
-    return ToleranceEntry(atol=atol, rtol=rtol, source="measured", notes=notes)
+def _m(atol: float, rtol: float, run_ref: str, notes: str = "") -> ToleranceEntry:
+    return ToleranceEntry(
+        atol=atol, rtol=rtol, source="measured", notes=notes, run_ref=run_ref
+    )
+
+
+def _u(atol: float, rtol: float, notes: str = "") -> ToleranceEntry:
+    return ToleranceEntry(atol=atol, rtol=rtol, source="unsourced", notes=notes)
 
 
 def _d(atol: float, rtol: float, notes: str = "") -> ToleranceEntry:
     return ToleranceEntry(atol=atol, rtol=rtol, source="derived", notes=notes)
 
 
-_CLOUD_NOTE = "measured on Qwen3-0.6B; cloud validation v0.5.31"
+_CLOUD_NOTE = (
+    "reported as measured on Qwen3-0.6B (cloud validation v0.5.31); "
+    "no committed run — see _MEASURED_RUN_REFS"
+)
 _DM_NOTE = "derived: decoder-small atol × 2 (2× more layers)"
 _DL_NOTE = "derived: decoder-small atol × 4 (4× more layers)"
 _ENC_NOTE = "derived: decoder-small atol × 0.5 (bidirectional; no KV cache)"
@@ -280,20 +331,20 @@ _GLM52_NOTE = "derived: GLM 5.2 744B/40B active; IndexShare routing; decoder-lar
 
 _FAMILY_TOLERANCE_TABLE: dict[tuple[str, str, str], ToleranceEntry] = {
     # ── decoder-small ─────────────────────────────────────────────────────
-    ("decoder-small", "cuda", "float32"): _m(1e-4, 1e-5, _CLOUD_NOTE),
-    ("decoder-small", "cuda", "float16"): _m(1e-3, 1e-3, _CLOUD_NOTE),
-    ("decoder-small", "cuda", "bfloat16"): _m(1e-2, 1e-3, _CLOUD_NOTE),
-    ("decoder-small", "rocm", "float32"): _m(1e-3, 1e-4, _CLOUD_NOTE),
-    ("decoder-small", "rocm", "float16"): _m(2e-3, 1e-3, _CLOUD_NOTE),
-    ("decoder-small", "rocm", "bfloat16"): _m(2e-2, 1e-3, _CLOUD_NOTE),
-    ("decoder-small", "mps", "float32"): _m(1e-4, 1e-5, _CLOUD_NOTE),
-    ("decoder-small", "mps", "float16"): _m(1e-3, 1e-3, _CLOUD_NOTE),
-    ("decoder-small", "mps", "bfloat16"): _m(1e-2, 1e-3, _CLOUD_NOTE),
-    ("decoder-small", "xla", "float32"): _m(0.5, 1e-2, _CLOUD_NOTE),
-    ("decoder-small", "xla", "bfloat16"): _m(0.5, 1e-2, _CLOUD_NOTE),
-    ("decoder-small", "cpu", "float32"): _m(1e-6, 1e-6, _CLOUD_NOTE),
-    ("decoder-small", "cpu", "float16"): _m(1e-4, 1e-4, _CLOUD_NOTE),
-    ("decoder-small", "cpu", "bfloat16"): _m(1e-3, 1e-4, _CLOUD_NOTE),
+    ("decoder-small", "cuda", "float32"): _u(1e-4, 1e-5, _CLOUD_NOTE),
+    ("decoder-small", "cuda", "float16"): _u(1e-3, 1e-3, _CLOUD_NOTE),
+    ("decoder-small", "cuda", "bfloat16"): _u(1e-2, 1e-3, _CLOUD_NOTE),
+    ("decoder-small", "rocm", "float32"): _u(1e-3, 1e-4, _CLOUD_NOTE),
+    ("decoder-small", "rocm", "float16"): _u(2e-3, 1e-3, _CLOUD_NOTE),
+    ("decoder-small", "rocm", "bfloat16"): _u(2e-2, 1e-3, _CLOUD_NOTE),
+    ("decoder-small", "mps", "float32"): _u(1e-4, 1e-5, _CLOUD_NOTE),
+    ("decoder-small", "mps", "float16"): _u(1e-3, 1e-3, _CLOUD_NOTE),
+    ("decoder-small", "mps", "bfloat16"): _u(1e-2, 1e-3, _CLOUD_NOTE),
+    ("decoder-small", "xla", "float32"): _u(0.5, 1e-2, _CLOUD_NOTE),
+    ("decoder-small", "xla", "bfloat16"): _u(0.5, 1e-2, _CLOUD_NOTE),
+    ("decoder-small", "cpu", "float32"): _u(1e-6, 1e-6, _CLOUD_NOTE),
+    ("decoder-small", "cpu", "float16"): _u(1e-4, 1e-4, _CLOUD_NOTE),
+    ("decoder-small", "cpu", "bfloat16"): _u(1e-3, 1e-4, _CLOUD_NOTE),
     # ── decoder-medium ────────────────────────────────────────────────────
     ("decoder-medium", "cuda", "float32"): _d(2e-4, 1e-5, _DM_NOTE),
     ("decoder-medium", "cuda", "float16"): _d(2e-3, 1e-3, _DM_NOTE),
@@ -358,8 +409,8 @@ _FAMILY_TOLERANCE_TABLE: dict[tuple[str, str, str], ToleranceEntry] = {
     # Trainium (AWS Neuron) supports float32 and bfloat16.
     # Measured base: atol=1e-4 (float32), 1e-2 (bfloat16).
     # Family scaling follows same methodology as other backends.
-    ("decoder-small", "trainium", "float32"): _m(1e-4, 1e-5, _CLOUD_NOTE),
-    ("decoder-small", "trainium", "bfloat16"): _m(1e-2, 1e-3, _CLOUD_NOTE),
+    ("decoder-small", "trainium", "float32"): _u(1e-4, 1e-5, _CLOUD_NOTE),
+    ("decoder-small", "trainium", "bfloat16"): _u(1e-2, 1e-3, _CLOUD_NOTE),
     ("decoder-medium", "trainium", "float32"): _d(2e-4, 1e-5, _DM_NOTE),
     ("decoder-medium", "trainium", "bfloat16"): _d(2e-2, 1e-3, _DM_NOTE),
     ("decoder-large", "trainium", "float32"): _d(4e-4, 1e-5, _DL_NOTE),
@@ -878,14 +929,22 @@ class ToleranceDB:
 
         if (b, d) in self._table:
             base = self._table[(b, d)]
-            source = "measured" if (b, d) in _TOLERANCE_TABLE else "derived"
             notes = "base (backend, dtype) lookup — no model-family entry"
+            run_ref = ""
             if (b, d) in _UNVERIFIED_KEYS:
                 source = "fallback"
                 notes = "unverified — see _UNVERIFIED_KEYS"
+            elif (b, d) in _MEASURED_RUN_REFS:
+                source = "measured"
+                run_ref = _MEASURED_RUN_REFS[(b, d)]
+            elif (b, d) in _TOLERANCE_TABLE:
+                source = "unsourced"
+            else:
+                source = "derived"
         else:
             base = _DEFAULT_TOLERANCE
             source = "fallback"
+            run_ref = ""
             notes = f"unknown backend '{b}' — using safe default"
             logger.warning(
                 "ToleranceDB: no entry for backend '%s' (dtype='%s') — "
@@ -896,7 +955,7 @@ class ToleranceDB:
                 base.atol,
             )
         return ToleranceEntry(
-            atol=base.atol, rtol=base.rtol, source=source, notes=notes
+            atol=base.atol, rtol=base.rtol, source=source, notes=notes, run_ref=run_ref
         )
 
     def register(self, backend: str, dtype: str, atol: float, rtol: float) -> None:
@@ -904,7 +963,7 @@ class ToleranceDB:
 
         Note: the ``source`` label returned by subsequent ``get()`` calls reflects
         whether the *original* ``(backend, dtype)`` key was in the built-in
-        ``_TOLERANCE_TABLE`` (``"measured"``) or not (``"derived"``). It does not
+        ``_TOLERANCE_TABLE`` (its built-in label) or not (``"derived"``). It does not
         track the provenance of the custom value. Use :meth:`register_family` if
         you need explicit source metadata.
 
@@ -926,14 +985,21 @@ class ToleranceDB:
         dtype: str,
         atol: float,
         rtol: float,
-        source: str = "measured",
+        source: str | None = None,
         notes: str = "",
+        run_ref: str = "",
     ) -> None:
         """Register a custom tolerance for ``(model_family, backend, dtype)``.
 
+        ``source`` defaults to ``"measured"`` when ``run_ref`` is given and to
+        ``"unsourced"`` otherwise.
+
         Raises:
-            ValueError: If ``atol`` or ``rtol`` is negative.
+            ValueError: If ``atol`` or ``rtol`` is negative, or ``source`` is
+                ``"measured"`` without a ``run_ref``.
         """
+        if source is None:
+            source = "measured" if run_ref.strip() else "unsourced"
         if atol < 0:
             raise ValueError(f"atol must be >= 0, got {atol}")
         if rtol < 0:
@@ -944,7 +1010,9 @@ class ToleranceDB:
                 backend.strip().lower(),
                 dtype.strip().lower(),
             )
-        ] = ToleranceEntry(atol=atol, rtol=rtol, source=source, notes=notes)
+        ] = ToleranceEntry(
+            atol=atol, rtol=rtol, source=source, notes=notes, run_ref=run_ref
+        )
 
     def all_backends(self) -> list[str]:
         """Return all backend names with registered base tolerances."""
@@ -977,5 +1045,6 @@ class ToleranceDB:
                 "rtol": te.rtol,
                 "source": te.source,
                 "notes": te.notes,
+                "run_ref": te.run_ref,
             }
         return result
