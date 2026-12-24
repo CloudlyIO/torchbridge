@@ -29,6 +29,15 @@ from torchbridge.testing.otel_exporter import OTEL_AVAILABLE, ValidationSpanExpo
 from torchbridge.testing.report import QualificationReport
 from torchbridge.testing.suite import BackendTolerance, CrossBackendTestSuite
 from torchbridge.testing.tolerance_db import ToleranceDB, TolerancePair
+from torchbridge.testing.trajectory import (
+    TRAJECTORY_SCHEMA,
+    TRAJECTORY_SCHEMA_VERSION,
+    TrajectoryFormatError,
+    TrajectoryRecord,
+    TrajectorySteps,
+    load_trajectory,
+    make_header,
+)
 
 __all__ = [
     "ComplianceCertificate",
@@ -40,6 +49,13 @@ __all__ = [
     "QualificationReport",
     "ToleranceDB",
     "TolerancePair",
+    "TRAJECTORY_SCHEMA",
+    "TRAJECTORY_SCHEMA_VERSION",
+    "TrajectoryFormatError",
+    "TrajectoryRecord",
+    "TrajectorySteps",
+    "load_trajectory",
+    "make_header",
     "ValidationSpanExporter",
     "OTEL_AVAILABLE",
     "cross_backend",
