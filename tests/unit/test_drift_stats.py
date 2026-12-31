@@ -228,9 +228,12 @@ def test_bootstrap_same_seed_same_output_different_seed_different() -> None:
     v = np.random.default_rng(7).normal(size=40)
     a = ds.bootstrap_median_ci(v, n_boot=2000, seed=11)
     b = ds.bootstrap_median_ci(v, n_boot=2000, seed=11)
-    c = ds.bootstrap_median_ci(v, n_boot=2000, seed=12)
+    others = [ds.bootstrap_median_ci(v, n_boot=2000, seed=s) for s in (12, 13, 14)]
+    c = others[0]
     assert a == b
-    assert (a.low, a.high) != (c.low, c.high)
+    # The bounds land on a few discrete order-statistic values, so two seeds
+    # can agree by chance; across several seeds they must not all agree.
+    assert any((a.low, a.high) != (o.low, o.high) for o in others)
     assert a.median == c.median == float(np.median(v))
     assert (a.n, a.n_boot, a.seed, a.level) == (40, 2000, 11, 0.95)
 
