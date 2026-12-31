@@ -40,6 +40,13 @@ gives the same fit, and no free constant is left.
   ``MIN_SENSITIVITY_STEPS`` steps left, so a reader can see whether the floor
   rule drives the result.
 
+Secondary statistic (``drift_area``): the trapezoidal area under ``d_rel(t)``
+divided by ``T - 1``, a time-averaged ``d_rel`` that says how large the drift
+is rather than whether it grows. Summarised across prompts the same way
+(median, bootstrap CI over prompts), and optionally as a paired ratio to a
+within-SKU floor run (``drift_area_ratio``). No log is taken, so zeros need
+no floor. It is reported next to the slope, never used as the growth rule.
+
 The slope is only meaningful when both sides of every comparison received
 the same input tokens at every step (teacher-forced, or a shared token
 stream).
@@ -47,6 +54,7 @@ stream).
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -335,7 +343,7 @@ def bootstrap_median_ci(
     Draws ``n_boot`` resamples of the values with replacement (one value per
     prompt), takes the median of each, and reports the ``(1 - level) / 2``
     and ``(1 + level) / 2`` quantiles of those medians. The same ``seed``
-    gives the same output.
+    gives the same output, whatever the order of ``values``.
 
     Args:
         values: One finite value per independent unit (prompt).
@@ -359,6 +367,9 @@ def bootstrap_median_ci(
     if isinstance(seed, bool) or not isinstance(seed, (int, np.integer)):
         raise TypeError(f"seed must be an int, got {type(seed).__name__}")
 
+    # Resample from the sorted values so that, for a fixed seed, the interval
+    # does not depend on the order the prompts were given in.
+    v = np.sort(v)
     rng = np.random.default_rng(seed)
     n = v.size
     block = max(1, _BOOT_BLOCK_ELEMS // n)
@@ -376,4 +387,266 @@ def bootstrap_median_ci(
         n_boot=int(n_boot),
         seed=int(seed),
         level=float(level),
+    )
+
+
+# ── Secondary statistic: area under d_rel(t) ─────────────────────────────────────
+#
+# The slope says whether d_rel trends with step, not how large it is. The
+# normalised trapezoidal area
+#
+#     A = (1 / (T - 1)) * sum_{t=1}^{T-1} (d_rel(t) + d_rel(t + 1)) / 2
+#
+# is a time-averaged d_rel, in the units of d_rel, comparable across prompts
+# of different length. No log is taken, so d_rel = 0 contributes 0 and the
+# resolution floor does not apply. It is reported next to the slope and is
+# never the growth decision rule.
+
+
+@dataclass(frozen=True)
+class DriftAreas:
+    """Normalised area under ``d_rel(t)`` per prompt.
+
+    Arrays in the first group are aligned with each other, one entry per
+    prompt that was not excluded, in input order.
+
+    Attributes:
+        values: Normalised trapezoidal area per kept prompt.
+        prompt_index: Input index of each kept prompt.
+        n_steps: Number of steps integrated per kept prompt (``T``, or the
+            horizon when one is set), so a reader can check that length is
+            not confounded with the area.
+        n_excluded: Number of prompts dropped, for any reason.
+        excluded: Input indices of all dropped prompts.
+        non_finite: Input indices dropped for a non-finite step inside the
+            integrated window.
+        too_short: Input indices dropped for having fewer than 2 steps, or
+            fewer than ``horizon`` steps when one is set.
+        n_prompts: Number of prompts given.
+        horizon: Fixed horizon ``H`` (first ``H`` steps), or None when each
+            prompt is integrated over its own observed steps.
+    """
+
+    values: np.ndarray
+    prompt_index: np.ndarray
+    n_steps: np.ndarray
+    n_excluded: int
+    excluded: tuple[int, ...]
+    non_finite: tuple[int, ...]
+    too_short: tuple[int, ...]
+    n_prompts: int
+    horizon: int | None
+
+    def median_ci(
+        self,
+        n_boot: int = DEFAULT_N_BOOT,
+        level: float = DEFAULT_LEVEL,
+        seed: int = 0,
+    ) -> MedianCI:
+        """``bootstrap_median_ci`` of the per-prompt areas."""
+        return bootstrap_median_ci(self.values, n_boot=n_boot, level=level, seed=seed)
+
+
+@dataclass(frozen=True)
+class AreaRatio:
+    """Paired per-prompt ratio ``area(pair) / area(floor)``.
+
+    ``ratio``, ``low`` and ``high`` are the median of the per-prompt log
+    ratios and its percentile bootstrap interval, exponentiated.
+
+    Attributes:
+        ratio: ``exp(median(log_ratios))``.
+        low: Lower bound of the interval, on the ratio scale.
+        high: Upper bound of the interval, on the ratio scale.
+        log_ratios: ``log(area_pair / area_floor)`` per prompt used.
+        prompt_index: Input index of each prompt used.
+        floor_zero: Input indices where the floor area is exactly 0, so the
+            ratio is undefined (both areas 0 included). Not given ``inf``.
+        pair_zero: Input indices where the pair area is exactly 0 and the
+            floor area is not, so the log ratio would be ``-inf``.
+        unpaired: Input indices excluded from either side.
+        n: Number of prompts in the median.
+        n_boot: Bootstrap resamples.
+        seed: Bootstrap seed.
+        level: Coverage of the interval.
+    """
+
+    ratio: float
+    low: float
+    high: float
+    log_ratios: np.ndarray
+    prompt_index: np.ndarray
+    floor_zero: tuple[int, ...]
+    pair_zero: tuple[int, ...]
+    unpaired: tuple[int, ...]
+    n: int
+    n_boot: int
+    seed: int
+    level: float
+
+    @property
+    def n_floor_zero(self) -> int:
+        return len(self.floor_zero)
+
+    @property
+    def n_pair_zero(self) -> int:
+        return len(self.pair_zero)
+
+    @property
+    def n_unpaired(self) -> int:
+        return len(self.unpaired)
+
+
+def _check_horizon(horizon: int | None) -> None:
+    if horizon is None:
+        return
+    if isinstance(horizon, bool) or not isinstance(horizon, (int, np.integer)):
+        raise TypeError(f"horizon must be an int or None, got {type(horizon).__name__}")
+    if horizon < 2:
+        raise ValueError(f"horizon must be at least 2, got {horizon}")
+
+
+def normalised_area(
+    d_rel: np.ndarray | Sequence[float], horizon: int | None = None
+) -> float | None:
+    """Trapezoidal area under ``d_rel(t)``, ``t = 1..T``, divided by ``T - 1``.
+
+    With ``horizon`` set, only the first ``horizon`` steps are integrated.
+    Returns ``None`` when the prompt cannot be integrated: fewer than 2 steps
+    (or fewer than ``horizon``), or a non-finite step inside the window.
+    """
+    _check_horizon(horizon)
+    d = np.asarray(d_rel, dtype=np.float64)
+    if d.ndim != 1:
+        raise ValueError(f"d_rel must be 1-D, got shape {d.shape}")
+    if np.any(d < 0):
+        raise ValueError("d_rel must be non-negative")
+    need = 2 if horizon is None else int(horizon)
+    if d.size < need:
+        return None
+    if horizon is not None:
+        d = d[:need]
+    if not np.all(np.isfinite(d)):
+        return None
+    return float(np.sum(0.5 * (d[1:] + d[:-1])) / (d.size - 1))
+
+
+def drift_area(
+    d_rel: np.ndarray | Sequence[Sequence[float]], horizon: int | None = None
+) -> DriftAreas:
+    """Normalised area under ``d_rel(t)`` for every prompt.
+
+    Args:
+        d_rel: ``d_rel[i][t]`` for prompt ``i``, step ``t``. A 2-D array or a
+            sequence of sequences; prompts may have different lengths (each
+            is integrated over its own steps).
+        horizon: Integrate only the first ``horizon`` steps, excluding
+            prompts shorter than that, so length is held constant.
+
+    Prompts with fewer than 2 steps (or fewer than ``horizon``) and prompts
+    with a non-finite step inside the window are excluded and counted, never
+    imputed. A prompt that is too short is counted as too short even if it
+    also has a non-finite step.
+    """
+    _check_horizon(horizon)
+    rows = _rows(d_rel, "d_rel")
+    values: list[float] = []
+    index: list[int] = []
+    steps: list[int] = []
+    non_finite: list[int] = []
+    too_short: list[int] = []
+    need = 2 if horizon is None else int(horizon)
+    for i, d in enumerate(rows):
+        try:
+            area = normalised_area(d, horizon)
+        except ValueError as e:
+            raise ValueError(f"prompt {i}: {e}") from None
+        if area is None:
+            (too_short if d.size < need else non_finite).append(i)
+            continue
+        values.append(area)
+        index.append(i)
+        steps.append(d.size if horizon is None else need)
+    excluded = tuple(sorted(non_finite + too_short))
+    return DriftAreas(
+        values=np.asarray(values, dtype=np.float64),
+        prompt_index=np.asarray(index, dtype=np.int64),
+        n_steps=np.asarray(steps, dtype=np.int64),
+        n_excluded=len(excluded),
+        excluded=excluded,
+        non_finite=tuple(non_finite),
+        too_short=tuple(too_short),
+        n_prompts=len(rows),
+        horizon=None if horizon is None else int(horizon),
+    )
+
+
+def drift_area_ratio(
+    pair: DriftAreas,
+    floor: DriftAreas,
+    n_boot: int = DEFAULT_N_BOOT,
+    level: float = DEFAULT_LEVEL,
+    seed: int = 0,
+) -> AreaRatio:
+    """Paired ratio of a device pair's areas to a within-SKU floor run.
+
+    Prompts are paired by input index, so both runs must cover the same
+    prompts in the same order, with the same horizon. A prompt excluded on
+    either side is counted as unpaired. Where the floor area is exactly 0
+    (bit-identical units) the ratio is undefined and the prompt is counted in
+    ``floor_zero`` rather than given an infinite ratio; where only the pair
+    area is 0 it is counted in ``pair_zero``. The rest give
+    ``log(area_pair / area_floor)``, summarised by their median and a
+    percentile bootstrap interval over prompts, then exponentiated.
+
+    Raises:
+        ValueError: The runs differ in prompt count or horizon, or no prompt
+            has a defined ratio.
+    """
+    if pair.n_prompts != floor.n_prompts:
+        raise ValueError(
+            f"prompt count differs: pair {pair.n_prompts} vs floor {floor.n_prompts}"
+        )
+    if pair.horizon != floor.horizon:
+        raise ValueError(
+            f"horizon differs: pair {pair.horizon} vs floor {floor.horizon}"
+        )
+    p_area = dict(zip(pair.prompt_index.tolist(), pair.values.tolist(), strict=True))
+    f_area = dict(zip(floor.prompt_index.tolist(), floor.values.tolist(), strict=True))
+
+    logs: list[float] = []
+    index: list[int] = []
+    floor_zero: list[int] = []
+    pair_zero: list[int] = []
+    unpaired: list[int] = []
+    for i in range(pair.n_prompts):
+        if i not in p_area or i not in f_area:
+            unpaired.append(i)
+        elif f_area[i] == 0.0:
+            floor_zero.append(i)
+        elif p_area[i] == 0.0:
+            pair_zero.append(i)
+        else:
+            logs.append(math.log(p_area[i]) - math.log(f_area[i]))
+            index.append(i)
+    if not logs:
+        raise ValueError(
+            "no prompt has a defined area ratio "
+            f"(floor zero {len(floor_zero)}, pair zero {len(pair_zero)}, "
+            f"unpaired {len(unpaired)})"
+        )
+    ci = bootstrap_median_ci(logs, n_boot=n_boot, level=level, seed=seed)
+    return AreaRatio(
+        ratio=math.exp(ci.median),
+        low=math.exp(ci.low),
+        high=math.exp(ci.high),
+        log_ratios=np.asarray(logs, dtype=np.float64),
+        prompt_index=np.asarray(index, dtype=np.int64),
+        floor_zero=tuple(floor_zero),
+        pair_zero=tuple(pair_zero),
+        unpaired=tuple(unpaired),
+        n=ci.n,
+        n_boot=ci.n_boot,
+        seed=ci.seed,
+        level=ci.level,
     )
