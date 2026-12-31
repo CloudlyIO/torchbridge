@@ -40,6 +40,26 @@ gives the same fit, and no free constant is left.
   ``MIN_SENSITIVITY_STEPS`` steps left, so a reader can see whether the floor
   rule drives the result.
 
+Windowed amplification (secondary to the slope). The raw ratio
+``d_t / d_1`` has a one-sample denominator, a max-over-steps numerator that
+grows with the number of steps, and freezes at 1.0 when step 1 is exact.
+``windowed_daf`` replaces it, per prompt, with medians over windows of ``w``
+steps (default ``DEFAULT_WINDOW = 5``), after raising every step to its
+resolution floor ``r_t``::
+
+    base  = median(d_rel(1..w))
+    daf_w = median(d_rel(T-w+1..T)) / base
+    peak  = max_t d_rel(t) / base        (descriptive only)
+
+``floor_relative_daf`` compares a device pair with a within-SKU floor (two
+units of the same SKU) run on the same prompts, paired by prompt id::
+
+    log_ratio_i = log daf_w(pair, i) - log daf_w(floor, i)
+    ratio       = exp(median_i log_ratio_i)
+
+with a bootstrap interval over prompts. An interval above 1 means the pair's
+late/early drift exceeds what two copies of the same device show.
+
 The slope is only meaningful when both sides of every comparison received
 the same input tokens at every step (teacher-forced, or a shared token
 stream).
@@ -47,6 +67,7 @@ stream).
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -58,6 +79,7 @@ from torchbridge.testing.drift_metrics import ulp
 DEFAULT_N_BOOT = 10_000
 DEFAULT_LEVEL = 0.95
 MIN_SENSITIVITY_STEPS = 10
+DEFAULT_WINDOW = 5
 
 # Upper bound on the size of one block of resampled indices (n_boot x n),
 # so a large bootstrap does not allocate everything at once.
@@ -376,4 +398,270 @@ def bootstrap_median_ci(
         n_boot=int(n_boot),
         seed=int(seed),
         level=float(level),
+    )
+
+
+# ── Windowed and floor-relative amplification ─────────────────────────────────
+
+
+@dataclass(frozen=True)
+class WindowedDAF:
+    """Per-prompt windowed amplification ``daf_w`` for a set of prompts.
+
+    Arrays in the first group are aligned with each other and with
+    ``prompt_ids``, one entry per prompt that was not excluded, in input
+    order. All values use ``d_rel`` raised to the resolution floor ``r_t``.
+
+    Attributes:
+        daf: ``median(d_rel(T-w+1..T)) / base`` per kept prompt.
+        base: ``median(d_rel(1..w))`` per kept prompt; never 0.
+        late: ``median(d_rel(T-w+1..T))`` per kept prompt.
+        peak: ``max_t d_rel(t) / base`` per kept prompt. Descriptive only:
+            a maximum over steps grows with the number of steps even when
+            nothing grows, so it is not a summary statistic.
+        n_steps: ``T`` per kept prompt.
+        prompt_ids: Id of each kept prompt.
+        excluded: Ids of prompts dropped for a non-finite step.
+        all_prompt_ids: Ids of every prompt given, kept or not, in order.
+        window: ``w``.
+        compute_dtype: Dtype that set the resolution floor, e.g. "bfloat16".
+    """
+
+    daf: np.ndarray
+    base: np.ndarray
+    late: np.ndarray
+    peak: np.ndarray
+    n_steps: np.ndarray
+    prompt_ids: tuple[object, ...]
+    excluded: tuple[object, ...]
+    all_prompt_ids: tuple[object, ...]
+    window: int
+    compute_dtype: str
+
+    @property
+    def n_excluded(self) -> int:
+        return len(self.excluded)
+
+    @property
+    def n_prompts(self) -> int:
+        return len(self.all_prompt_ids)
+
+    def median_ci(
+        self,
+        n_boot: int = DEFAULT_N_BOOT,
+        level: float = DEFAULT_LEVEL,
+        seed: int = 0,
+    ) -> MedianCI:
+        """``bootstrap_median_ci`` of the per-prompt ``daf``."""
+        return bootstrap_median_ci(self.daf, n_boot=n_boot, level=level, seed=seed)
+
+
+@dataclass(frozen=True)
+class FloorRelativeDAF:
+    """Pair ``daf_w`` relative to the within-SKU floor, paired by prompt.
+
+    Attributes:
+        ratio: ``exp(median_i log_ratio_i)``.
+        low: Lower bound of the bootstrap interval for ``ratio``.
+        high: Upper bound of the bootstrap interval for ``ratio``.
+        log_ratio: ``log daf_w(pair, i) - log daf_w(floor, i)`` per paired
+            prompt, aligned with ``prompt_ids``.
+        log_ratio_ci: ``bootstrap_median_ci`` of ``log_ratio``; ``ratio``,
+            ``low`` and ``high`` are its ``exp``.
+        pair_ci: ``bootstrap_median_ci`` of the pair's ``daf`` over the
+            paired prompts.
+        floor_ci: The same for the floor's ``daf``.
+        prompt_ids: Ids of the paired prompts.
+        excluded: Ids given to both sides but dropped because one side
+            excluded them for a non-finite step.
+        window: ``w`` shared by both sides.
+    """
+
+    ratio: float
+    low: float
+    high: float
+    log_ratio: np.ndarray
+    log_ratio_ci: MedianCI
+    pair_ci: MedianCI
+    floor_ci: MedianCI
+    prompt_ids: tuple[object, ...]
+    excluded: tuple[object, ...]
+    window: int
+
+    @property
+    def n(self) -> int:
+        return len(self.prompt_ids)
+
+
+def _check_window(window: int) -> None:
+    if isinstance(window, bool) or not isinstance(window, (int, np.integer)):
+        raise TypeError(f"window must be an int, got {type(window).__name__}")
+    if window < 1:
+        raise ValueError(f"window must be at least 1, got {window}")
+
+
+def windowed_daf(
+    d_rel: np.ndarray | Sequence[Sequence[float]],
+    ref_max_abs: np.ndarray | Sequence[Sequence[float]],
+    compute_dtype: torch.dtype,
+    window: int = DEFAULT_WINDOW,
+    prompt_ids: Sequence[object] | None = None,
+) -> WindowedDAF:
+    """Late-window over early-window median of ``d_rel``, per prompt.
+
+    Every step is first raised to its resolution floor
+    ``r_t = ulp(ref_max_abs_t, compute_dtype) / (2 * ref_max_abs_t)``, so the
+    baseline is never 0 and an exact first step does not freeze the ratio.
+    Then ``base = median(d(1..w))``, ``daf = median(d(T-w+1..T)) / base`` and
+    ``peak = max_t d(t) / base``. When ``T < 2w`` the two windows overlap.
+
+    A prompt with any non-finite step (``d_rel`` NaN or inf, or a
+    ``ref_max_abs`` that is not a finite positive number) is excluded and
+    listed by id, never imputed.
+
+    Args:
+        d_rel: ``d_rel[i][t]`` for prompt ``i``, step ``t``. A 2-D array or a
+            sequence of sequences; prompts may differ in length, each at
+            least ``window`` steps.
+        ref_max_abs: Reference ``max|logit|`` with the same layout.
+        compute_dtype: Dtype the device computed in; sets the floor.
+        window: ``w``, the number of steps in each window.
+        prompt_ids: One unique id per prompt, used by
+            ``floor_relative_daf`` to pair prompts. Defaults to the input
+            index ``0..n-1``.
+    """
+    _check_window(window)
+    d_rows = _rows(d_rel, "d_rel")
+    m_rows = _rows(ref_max_abs, "ref_max_abs")
+    if len(d_rows) != len(m_rows):
+        raise ValueError(
+            f"prompt count differs: d_rel {len(d_rows)} vs ref_max_abs {len(m_rows)}"
+        )
+    if prompt_ids is None:
+        ids: tuple[object, ...] = tuple(range(len(d_rows)))
+    else:
+        if isinstance(prompt_ids, (str, bytes)):
+            raise TypeError("prompt_ids must be a sequence of ids, not a string")
+        ids = tuple(prompt_ids)
+        if len(ids) != len(d_rows):
+            raise ValueError(f"prompt_ids has {len(ids)} ids for {len(d_rows)} prompts")
+        if len(set(ids)) != len(ids):
+            raise ValueError("prompt_ids must be unique")
+
+    daf: list[float] = []
+    base: list[float] = []
+    late: list[float] = []
+    peak: list[float] = []
+    n_steps: list[int] = []
+    kept: list[object] = []
+    excluded: list[object] = []
+    for i, (d, m) in enumerate(zip(d_rows, m_rows, strict=True)):
+        if d.shape != m.shape:
+            raise ValueError(
+                f"prompt {ids[i]!r}: step count differs: d_rel {d.size} vs "
+                f"ref_max_abs {m.size}"
+            )
+        if d.size < window:
+            raise ValueError(
+                f"prompt {ids[i]!r}: {d.size} steps is fewer than window {window}"
+            )
+        if np.any(d < 0) or np.any(m < 0):
+            raise ValueError(
+                f"prompt {ids[i]!r}: d_rel and ref_max_abs must be non-negative"
+            )
+        r = resolution_floor(m, compute_dtype)
+        if not (np.all(np.isfinite(d)) and np.all(np.isfinite(r))):
+            excluded.append(ids[i])
+            continue
+        v = np.maximum(d, r)
+        b = float(np.median(v[:window]))
+        lt = float(np.median(v[-window:]))
+        daf.append(lt / b)
+        base.append(b)
+        late.append(lt)
+        peak.append(float(v.max()) / b)
+        n_steps.append(int(d.size))
+        kept.append(ids[i])
+
+    return WindowedDAF(
+        daf=np.asarray(daf, dtype=np.float64),
+        base=np.asarray(base, dtype=np.float64),
+        late=np.asarray(late, dtype=np.float64),
+        peak=np.asarray(peak, dtype=np.float64),
+        n_steps=np.asarray(n_steps, dtype=np.int64),
+        prompt_ids=tuple(kept),
+        excluded=tuple(excluded),
+        all_prompt_ids=ids,
+        window=int(window),
+        compute_dtype=str(compute_dtype).replace("torch.", ""),
+    )
+
+
+def floor_relative_daf(
+    pair: WindowedDAF,
+    floor: WindowedDAF,
+    n_boot: int = DEFAULT_N_BOOT,
+    level: float = DEFAULT_LEVEL,
+    seed: int = 0,
+) -> FloorRelativeDAF:
+    """``exp(median_i (log daf_w(pair, i) - log daf_w(floor, i)))`` with a CI.
+
+    ``floor`` is the same prompts run on two units of the same SKU, same
+    software and settings. Prompts are paired by id. The two inputs must
+    have been given the same set of prompt ids and the same window; a prompt
+    present in only one is refused, not dropped. A prompt excluded on either
+    side for a non-finite step is left out of the pairing and listed in
+    ``excluded``.
+
+    The interval is the percentile bootstrap of the median log ratio over
+    prompts (``bootstrap_median_ci``), mapped through ``exp``. ``pair_ci``
+    and ``floor_ci`` are the medians of each side's ``daf`` over the same
+    paired prompts, bootstrapped with the same seed.
+    """
+    if not isinstance(pair, WindowedDAF) or not isinstance(floor, WindowedDAF):
+        raise TypeError("pair and floor must both be WindowedDAF results")
+    if pair.window != floor.window:
+        raise ValueError(f"window differs: pair {pair.window} vs floor {floor.window}")
+    if pair.compute_dtype != floor.compute_dtype:
+        raise ValueError(
+            f"compute_dtype differs: pair {pair.compute_dtype} vs "
+            f"floor {floor.compute_dtype}"
+        )
+    pair_all = set(pair.all_prompt_ids)
+    floor_all = set(floor.all_prompt_ids)
+    if pair_all != floor_all:
+        only_pair = [p for p in pair.all_prompt_ids if p not in floor_all]
+        only_floor = [p for p in floor.all_prompt_ids if p not in pair_all]
+        raise ValueError(
+            "pair and floor must cover the same prompts; "
+            f"only in pair: {only_pair!r}, only in floor: {only_floor!r}"
+        )
+
+    pair_at = {p: k for k, p in enumerate(pair.prompt_ids)}
+    floor_at = {p: k for k, p in enumerate(floor.prompt_ids)}
+    ids: list[object] = []
+    excluded: list[object] = []
+    for p in pair.all_prompt_ids:
+        if p in pair_at and p in floor_at:
+            ids.append(p)
+        else:
+            excluded.append(p)
+    if not ids:
+        raise ValueError("no prompt is valid on both sides")
+
+    pair_daf = pair.daf[[pair_at[p] for p in ids]]
+    floor_daf = floor.daf[[floor_at[p] for p in ids]]
+    log_ratio = np.log(pair_daf) - np.log(floor_daf)
+    ci = bootstrap_median_ci(log_ratio, n_boot=n_boot, level=level, seed=seed)
+    return FloorRelativeDAF(
+        ratio=math.exp(ci.median),
+        low=math.exp(ci.low),
+        high=math.exp(ci.high),
+        log_ratio=log_ratio,
+        log_ratio_ci=ci,
+        pair_ci=bootstrap_median_ci(pair_daf, n_boot=n_boot, level=level, seed=seed),
+        floor_ci=bootstrap_median_ci(floor_daf, n_boot=n_boot, level=level, seed=seed),
+        prompt_ids=tuple(ids),
+        excluded=tuple(excluded),
+        window=pair.window,
     )
